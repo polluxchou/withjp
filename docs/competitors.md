@@ -87,10 +87,13 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 | `20260818000000_competitor_shots_live_metrics.sql` | `competitor_shots` 加 `viewer_count` / `stream_started_at` / `captured_at`（直播态指标） |
 | `20260819000000_competitor_snapshot_language.sql` | `competitor_snapshots` 加 `language`（主页语言，地区的辅助参考） |
 | `20261009212901_competitor_quick_shot.sql` | 浏览器扩展一键上传：`competitor_shots` 加 `created_by`（→ users，上传人）+ 按人按天索引 + 去重部分唯一索引；新建 `competitor_viewer_readings`（在线人数读数）+ RLS |
-
 | `20261127124106_competitor_shots_quality.sql` | `competitor_shots` 加 `quality_tier`（格式 check）/ `quality_auto`：截图那一刻读到的直播清晰度。两列均可为空，老截图为 null。**需在 Supabase 面板 SQL Editor 手动执行（尚未应用）**；文件末尾的账本登记段已由 `npm run migrations:stamp` 生成，执行时一并登记；数据库类型（`src/lib/supabase/database.types.ts`）已含这两列 |
 
-> ⚠️ 迁移只能在 Supabase 面板 SQL Editor 手动跑（本仓库不本地 push 迁移）。042/043/044 均已应用；`20261127124106` **尚未应用**——它执行之前，扩展带上来的清晰度写不进库、截图写入会因找不到列而失败，检索接口按 `quality_tier` 取数也会报错，截图库页面不可用。所以必须先执行迁移，再让运营更新扩展。
+> ⚠️ 迁移只能在 Supabase 面板 SQL Editor 手动跑（本仓库不本地 push 迁移）。042/043/044 均已应用；`20261127124106` **尚未应用**。
+>
+> **迁移前受影响的范围很窄**：截图库页面的默认视图（不带清晰度筛选）照常可用，因为列表按 `*` 取列、只有「带 `quality=` 筛选」才会把 `quality_tier` 写进查询条件（读回的行没有这两列时按 `null` 补，见 `withShotQuality`）；只有**按清晰度筛选**的检索请求会因找不到列而报错（500）。上传侧：扩展 0.4.0 带来的清晰度写不进库，insert 会被拒（PostgREST `PGRST204` / Postgres `42703`），服务端现在会**去掉 `quality_tier` / `quality_auto` 两个键重插一次**（图只上传一次，照常回 201 / 207；第一次失败的错误码与信息记进服务端日志），所以截图不会丢，只是这段时间没有清晰度；其他错误码不重试。老版本扩展不带这两个字段，不受影响。
+>
+> 尽管如此，**迁移仍应在部署之前执行**：先执行迁移，再部署网页、让运营更新扩展，这样清晰度从第一张截图起就有，也不依赖重试兜底。
 
 ### 8.2 表
 
@@ -145,7 +148,6 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 | `pageReader.ts` | 扩展点击那一刻注入的一次性读取函数（复用 liveProbe，装在一次性宿主上、不留状态）；`renderReaderModule()` 生成 `extensions/live-shot/generated/page-reader.js` | `pageReader.test.ts`（含生成文件逐字一致） |
 | `quickShot.ts` | 一键上传的纯函数：Bearer 解析、handle 规范化、读数时刻窗口、日本时间 `shot_on`、人数原文限长与 int4 钳位、侧栏条目解析、读数行组装 | `quickShot.test.ts` |
 | `quickShotService.ts` | `/api/competitors/quick-shot` 业务逻辑（依赖注入，不 import next）：鉴权、不在库 404、重试幂等、207 部分成功、今日上传数（按上传时刻的日本时间自然日） | `quick-shot-api.integration.test.ts` |
-
 | `quality.ts` | 清晰度解析与展示：`parseQualityTier`（只认 `original` / `高度p[帧率]`，大小写与空白规范化，其余 null）、`parseShotQuality`（档位 + 是否自动，读不出一并 null）、`compareQualityTier`（original 在前，其余按高度降序、同高度带帧率的在前）、`KNOWN_QUALITY_TIERS` 与 `qualityFilterOptions`（筛选项 = 常见档位 + 已选中但不在常见列表里的 + 未知）、`qualityDisplay`（original / 未知走 i18n，其余原样显示） | `quality.test.ts` |
 | `shotSearchQuery.ts` | 截图库检索的参数解析 `parseShotSearchQuery`、游标编解码 `encodeCursor` / `decodeCursor`、游标过滤串 `cursorFilter`（空值排后的三键全序）、`expandCompetitorIds`（主账号带上子账号） | `shotSearchQuery.test.ts` |
 | `shotSessions.ts` | `assignSessions`：给每张截图标 `session_key`，并汇总各场的开播 / 下播 / 点赞 | `shotSessions.test.ts` |
@@ -177,10 +179,10 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 
 | 参数 | 含义 |
 | --- | --- |
-| `competitor` | 主播 `competitors.id`（uuid），可重复；不传 = 不限主播。主账号与子账号都能选 |
-| `children` | 选中主账号时是否连同它的子账号一起查，默认 `1`；`0` / `false` 关闭。不选主播时无意义 |
+| `competitor` | 主播 `competitors.id`（uuid），可重复，最多 50 个（`too many competitors`）；不传 = 不限主播。主账号与子账号都能选 |
+| `children` | 选中主账号时是否连同它的子账号一起查，默认 `1`；`0` / `false` 关闭。不选主播时无意义。展开时只读 `parent_id` 属于所选账号的行（不整表读竞品表），展开后账号数上限 300（`too many accounts`） |
 | `from` / `to` | 按 `shot_on` 过滤的起止日期（`YYYY-MM-DD`，含两端，`shot_on` 本身就是直播当地日历日，不做时区换算）；要求 `from ≤ to`；空串当缺省 |
-| `quality` | 清晰度，可重复：任一合法档位（`original` / `720p` / `1080p60` …，只认格式，不限于常见档位）或 `unknown`（`quality_tier` 为空）；多个取并集，与具体档位混选时 `unknown` 并进同一个 or |
+| `quality` | 清晰度，可重复：任一合法档位（`original` / `720p` / `1080p60` …，只认格式，不限于常见档位）或 `unknown`（`quality_tier` 为空）；多个取并集，与具体档位混选时 `unknown` 并进同一个 or；去重后最多 20 个，超过 `400 too many quality values` |
 | `cursor` | 上一页返回的 `nextCursor`，不透明串（base64url 编码的 `[shot_on, captured_at, id]`） |
 
 - **不带日期参数就返回全部**，含没有 `shot_on` 的（手动上传可能出现）；一设 `from` 或 `to`，`shot_on` 为空的行就不返回。「默认最近 30 天」是页面把日期写进网址实现的，接口本身不替你加。
@@ -189,7 +191,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 - **鉴权与读取范围**：`authGuard({ allowScope: COMPETITORS_SCOPE })`，与 `/api/competitors/shots` 完全一致——受限账号（`competitors` 范围）可读，返回全部竞品的截图，不按账号做范围限制；接口只读、无写操作。
 - **响应**：`{ data: { shots, sessions, nextCursor }, error: null }`。`shots` 是截图行（与看板同一组列，含 `quality_tier` / `quality_auto`、`uploader`），每行多一个 `session_key`；`sessions` 是本页涉及场次的字典，以 `session_key` 索引，值含 `startedAt` / `endedAt` / `approxEnd` / `likes` / `title`。
 - **场次归属**（`shotSessions.ts`，判据与 `liveSessions.ts` 文件头一致）：截图自报的开播时刻 `stream_started_at` 落在某条**导入**场次（`source=history`）的 `[开播 − 10 分钟, 下播]` 内就属于该场（下沿放宽是因为直播间自报的开播时刻带秒、导入的是整分钟；断线重连后自报的更晚开播时刻也并进来）；落不进任何导入场次的，以它自己的开播时刻成一场（`approxEnd`，没有下播与点赞）；没有 `stream_started_at` 的归入「未归场次」，按 `shot_on` 分组。
-- **错误**：非法参数 `400`，响应 `{ data: null, error: 'invalid competitor' | 'invalid children' | 'invalid from' | 'invalid to' | 'from after to' | 'invalid quality' | 'invalid cursor' }`；未登录 / 范围不符沿用 `authGuard` 的状态码与响应体；库错误 `500`。
+- **错误**：非法参数 `400`，响应 `{ data: null, error: 'invalid competitor' | 'invalid children' | 'invalid from' | 'invalid to' | 'from after to' | 'invalid quality' | 'too many quality values' | 'too many competitors' | 'too many accounts' | 'invalid cursor' }`；未登录 / 范围不符沿用 `authGuard` 的状态码与响应体；库错误 `500`。
 
 约定：`authGuard()` → `instanceof NextResponse` 兜 401 → service → `NextResponse.json({data,error})`。无 server action、无 `revalidatePath`；client 增删改后重取 `GET /api/competitors`。
 
@@ -245,7 +247,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
   - 值是 `Auto`（含「自动」「オート」）→ 第一层只显示 `Auto`，不带实际档位。再往行内的 `[aria-haspopup]` 元素（不是整行）分发悬停，等子菜单出现，取 `aria-checked="true"` 那一项的文字，解析 `Auto(<档位>)` → `{ tier: <档位>, auto: true }`；括号里没有合格档位 → `null`，不猜。
 - **收尾**：无论成败，`finally` 里分发离开事件，等设置面板与子菜单**自己关闭**（不需要 Esc、不点击），确认弹层都消失后才撤掉透明样式——否则随后的 `captureVisibleTab` 可能把仍在淡出的面板截进图里。没认出 Quality 行时弹层可能还没弹出来，要连续不在 300ms 才放行。等关闭时只看**悬停之前页面上没有的**弹层：悬停前先把已有的 `[role="dialog"][class*="tux-popover"]`（及单选项）元素引用存在本地数组里（不改页面 DOM、不打属性），无关的常驻弹层不会让每次读取都等满 1.5s；若原本就开着的那个正是我们读到 Quality 行的面板，仍然等它关。局限：透明样式的选择器分不出哪个是我们打开的，所以读取期间那个常驻弹层也会一并透明，读完撤样式即恢复。
 - **时间上界**：`QUALITY_WAIT`：轮询间隔 50ms；等面板最多 1s、等子菜单最多 1s、等弹层关闭最多 1.5s，总上界 `QUALITY_READ_MAX_MS = 3.5s`。核对时面板约 0.2–0.3s 出现、子菜单约 0.1s 出现，正常情况远低于上界；Auto 比手选多一次子菜单悬停。
-- **失败行为**：找不到齿轮（页面不是直播间播放器）时什么都不碰，连样式都不注入；找不到 Quality 行、子菜单没出现、括号里没档位、任何一步抛错，都是 `quality: null`，**其它读数（人数、同期、画面矩形）照常**，截图与上传不受影响。上传时只有读到才带 `quality_tier` / `quality_auto`；后台对缺失、非法值一律按「没读到」处理（两列置空，`parseShotQuality`），**绝不因清晰度拒绝上传**。老版本扩展不传这两个字段，行为不变。
+- **失败行为**：找不到齿轮（页面不是直播间播放器）时什么都不碰，连样式都不注入；找不到 Quality 行、子菜单没出现、括号里没档位、任何一步抛错，都是 `quality: null`，**其它读数（人数、同期、画面矩形）照常**，截图与上传不受影响。上传时只有读到才带 `quality_tier` / `quality_auto`；后台对缺失、非法值一律按「没读到」处理（两列置空，`parseShotQuality`），**绝不因清晰度拒绝上传**。老版本扩展不传这两个字段，行为不变。服务端还兜了一层部署顺序：库里还没有这两列（迁移未执行）时，带档位的 insert 会以 `PGRST204` / `42703` 被拒，`quickShotService.ts` 此时去掉两个质量键重插一次（图只传一次，不二次上传；错误码与信息记日志，成功后照常 201 / 207）；别的错误码不重试。重复认领旧行时的档位补写失败同样只记日志、不影响上传结果。
 - **弹窗**：确认页多一行「清晰度 720p」（自动档写「清晰度 720p（Auto）」；读不到写「清晰度 未知」）；这只是提示，不拦上传。
 
 **读取顺序与剩余限制**：画面矩形（`clip`）、人数样本、`visualScale`、`viewportWidth` 与 `capturedAt` 都是在画质读取**完成、面板已关**之后才测的，所以它们贴近随后 `captureVisibleTab` 的那一刻，不会被读画质的等待拖得过期。剩下的限制是读取本身：最坏要 ~3.5s（悬停、等面板、等关闭），这段时间里页面不应滚动或缩放窗口；正常情况下读取很快，影响很小。
