@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import { createQuickShotHandlers, type QuickShotDeps, type ShotRow } from '../../../../lib/competitors/quickShotService.ts'
 import type { CompetitorRef, ReadingRow } from '../../../../lib/competitors/quickShot.ts'
 
@@ -16,7 +17,9 @@ import type { CompetitorRef, ReadingRow } from '../../../../lib/competitors/quic
 //   9. GET 今日计数
 //  10. Supabase Auth 暂时不可用（verifyToken 抛错）→ 503 auth_unavailable，与「令牌无效」的 401 区分开，扩展不会因此登出
 //  11. 插件暂存后补传：24 小时内用原截图时刻（shot_on 是截图那天），超过就改用服务器时间
-//  12. GET 暂存区核对（shots 参数）：回传后台已有的 key；核对失败给 null、不影响今日计数；不带参数时响应不变
+//  12. 重复认领（重试命中旧截图 / 并发撞唯一索引认领先到的行）：旧行没有档位而这次读到了 → 补写；
+//      旧行已有档位绝不覆盖；补写失败不影响 2xx
+//  13. GET 暂存区核对（shots 参数）：回传后台已有的 key；核对失败给 null、不影响今日计数；不带参数时响应不变
 // ============================================================
 
 const SERVER_NOW = Date.UTC(2026, 9, 9, 15, 30) // 日本时间 2026-10-10 00:30 —— 与 UTC 不在同一天，日期写成 UTC 会被抓到
@@ -37,6 +40,7 @@ function makeDeps(over: Partial<QuickShotDeps> = {}, existingShotId: string | nu
     readings: [] as ReadingRow[][],
     counts: [] as [string, { startIso: string; endIso: string }][],
     checks: [] as [string, string[], string[]][],
+    backfills: [] as [string, { tier: string; auto: boolean | null }][],
   }
   const deps: QuickShotDeps = {
     verifyToken: async (t) => (t === 'good' ? { id: 'user-1' } : null),
@@ -52,6 +56,7 @@ function makeDeps(over: Partial<QuickShotDeps> = {}, existingShotId: string | nu
       return []
     },
     insertShot: async (row) => { calls.shots.push(row); return { id: 'shot-1' } },
+    backfillQuality: async (shotId, q) => { calls.backfills.push([shotId, q]); return null },
     insertReadings: async (rows) => { calls.readings.push(rows); return true },
     countTodayUploads: async (userId, day) => { calls.counts.push([userId, day]); return 7 },
     now: () => SERVER_NOW,
@@ -494,4 +499,108 @@ test('读到档位 → 两个键都写（auto 读不出时写 null）', async ()
   const { deps, calls } = makeDeps()
   await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'maybe' }))
   assert.equal('quality_tier' in calls.shots[0] && 'quality_auto' in calls.shots[0], true)
+})
+
+// ---- 重复认领时补写清晰度（旧行没有档位、这次读到了）----
+// backfillQuality 的契约：只在旧行 quality_tier 仍为空时才写（路由里是 .is('quality_tier', null) 条件更新，原子、不覆盖）。
+// 下面的替身按这个契约实现一张只有一行的「库」，用来证明服务层只在该补的时候才调用、且调用不改变 2xx 结果。
+
+function fakeShotQuality(initial: { tier: string | null; auto: boolean | null }, fail?: 'error' | 'throw') {
+  const row = { ...initial }
+  const log: string[] = []
+  const backfillQuality: QuickShotDeps['backfillQuality'] = async (_id, q) => {
+    log.push(`${q.tier}/${q.auto}`)
+    if (fail === 'throw') throw new Error('db down')
+    if (fail === 'error') return { code: '42703', message: 'column quality_tier does not exist' }
+    if (row.tier === null) {
+      row.tier = q.tier
+      row.auto = q.auto
+    }
+    return null
+  }
+  return { row, log, backfillQuality }
+}
+
+test('重试命中旧截图：旧行没有档位、这次带了合法档位 → 补写两列，仍不重复传桶 / 写截图', async () => {
+  const db = fakeShotQuality({ tier: null, auto: null })
+  const { deps, calls } = makeDeps({ backfillQuality: db.backfillQuality }, 'shot-old')
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.uploads, 0)
+  assert.equal(calls.shots.length, 0)
+  assert.deepEqual(db.row, { tier: '720p', auto: true })
+})
+
+test('并发撞唯一索引认领了先到的行（insertShot 回 existed）：同样补写', async () => {
+  const db = fakeShotQuality({ tier: null, auto: null })
+  const backfills: string[] = []
+  const { deps } = makeDeps({
+    insertShot: async () => ({ id: 'shot-raced', existed: true }),
+    backfillQuality: async (id, q) => { backfills.push(id); return db.backfillQuality(id, q) },
+  })
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '540p', quality_auto: 'false' }))
+  assert.equal(r.status, 201)
+  assert.deepEqual(backfills, ['shot-raced'])
+  assert.deepEqual(db.row, { tier: '540p', auto: false })
+})
+
+test('重试命中旧截图：旧行已有档位 → 不改（先到的读数为准）', async () => {
+  const db = fakeShotQuality({ tier: '1080p', auto: false })
+  const { deps } = makeDeps({ backfillQuality: db.backfillQuality }, 'shot-old')
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.deepEqual(db.row, { tier: '1080p', auto: false })
+})
+
+test('重试这次也没读到档位（缺失 / 非法）→ 不补写，不调用 backfillQuality', async () => {
+  for (const extra of [{}, { quality_tier: '4k', quality_auto: 'true' }, { quality_auto: 'true' }] as Record<string, string>[]) {
+    const db = fakeShotQuality({ tier: null, auto: null })
+    const { deps } = makeDeps({ backfillQuality: db.backfillQuality }, 'shot-old')
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), ...extra }))
+    assert.equal(r.status, 201)
+    assert.deepEqual(db.log, [])
+    assert.deepEqual(db.row, { tier: null, auto: null })
+  }
+})
+
+test('全新上传：档位随 insert 写入，不走补写', async () => {
+  const db = fakeShotQuality({ tier: null, auto: null })
+  const { deps, calls } = makeDeps({ backfillQuality: db.backfillQuality })
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.shots[0].quality_tier, '720p')
+  assert.deepEqual(db.log, [])
+})
+
+for (const mode of ['error', 'throw'] as const) {
+  test(`补写失败（${mode === 'error' ? '返回错误' : '抛异常'}）→ 仍回既有的成功响应，读数照常补写，错误码与信息进日志`, async () => {
+    const db = fakeShotQuality({ tier: null, auto: null }, mode)
+    const { deps, calls } = makeDeps({ backfillQuality: db.backfillQuality }, 'shot-old')
+    const logged: unknown[][] = []
+    const realError = console.error
+    console.error = (...a: unknown[]) => { logged.push(a) }
+    let r: { status: number; body: unknown }
+    try {
+      r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+    } finally {
+      console.error = realError
+    }
+    assert.equal(r.status, 201)
+    assert.equal((r.body as { error: unknown }).error, null)
+    assert.equal((r.body as { data: { shot_id: string } }).data.shot_id, 'shot-old')
+    assert.ok(calls.readings.length >= 1, '读数照常补写')
+    assert.equal(logged.length, 1)
+    assert.match(logged[0].map(String).join(' '), mode === 'error' ? /42703.*quality_tier/ : /db down/)
+  })
+}
+
+test('路由里的补写是 .is(quality_tier, null) 条件更新，且 23505 认领把 existed 交给服务层（源码断言）', () => {
+  const route = readFileSync(new URL('./route.ts', import.meta.url), 'utf8')
+  const start = route.indexOf('backfillQuality:')
+  assert.ok(start >= 0, '路由要绑定 backfillQuality')
+  const body = route.slice(start, route.indexOf('insertReadings:', start))
+  assert.match(body, /\.update\(\{ quality_tier: [^}]*quality_auto: [^}]*\}\)/)
+  assert.match(body, /\.eq\('id', shotId\)/)
+  assert.match(body, /\.is\('quality_tier', null\)/)
+  assert.match(route, /return id \? \{ id, existed: true \} : null/)
 })

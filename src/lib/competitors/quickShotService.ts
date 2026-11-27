@@ -57,7 +57,19 @@ export interface QuickShotDeps {
     competitorIds: string[],
     capturedAtIsos: string[],
   ) => Promise<{ competitor_id: string; captured_at: string }[] | null>
-  insertShot: (row: ShotRow) => Promise<{ id: string } | null>
+  /**
+   * existed=true：insert 撞了唯一索引（双击 / 并发重试），返回的是先到的那一行的 id，这次并没有新写入。
+   */
+  insertShot: (row: ShotRow) => Promise<{ id: string; existed?: boolean } | null>
+  /**
+   * 重复认领旧行时，给「还没有档位」的旧行补上这次读到的清晰度。
+   * 契约：只在旧行 quality_tier 仍为空时才写（原子的条件更新），已有档位绝不覆盖。
+   * 失败返回 `{ code, message }`（成功返回 null）；服务层只记日志，不影响上传结果。
+   */
+  backfillQuality: (
+    shotId: string,
+    quality: { tier: QualityTier; auto: boolean | null },
+  ) => Promise<{ code: string | null; message: string } | null>
   insertReadings: (rows: ReadingRow[]) => Promise<boolean>
   /**
    * created_by=userId、tag=live_manual、上传时刻 created_at 落在 [startIso, endIso) 的截图数；查询失败返回 null。
@@ -137,8 +149,11 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
     // 顺带把上次 207 没写进去的读数补上
     const existingId = await deps.findShot(user.id, target.id, capturedAtIso)
     let shotId: string
+    // 这次上传认领的是已有的行（重试命中旧截图，或并发时撞唯一索引认领了先到的行）
+    let claimedExisting = false
     if (existingId) {
       shotId = existingId
+      claimedExisting = true
     } else {
       const uploaded = await deps.uploadImage(SHOT_BUCKET, file)
       if (uploaded.url === null) return fail(500, 'upload_failed')
@@ -155,6 +170,20 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
       })
       if (!shot) return fail(500, 'db_error')
       shotId = shot.id
+      claimedExisting = shot.existed === true
+    }
+
+    // 旧行是没读到档位时写的（老扩展、或当时没读出来），这次读到了就补上；已有档位的行不动（条件更新由 dep 保证）。
+    // 只是附加信息：失败只记错误码与信息，不改变这次上传的成功响应。
+    if (claimedExisting && quality.tier !== null) {
+      const tier = quality.tier
+      let failed: { code: string | null; message: string } | null
+      try {
+        failed = await deps.backfillQuality(shotId, { tier, auto: quality.auto })
+      } catch (e) {
+        failed = { code: null, message: e instanceof Error ? e.message : 'backfillQuality threw' }
+      }
+      if (failed) console.error('[quick-shot] backfillQuality', failed.code, failed.message)
     }
 
     const readings = buildReadings({

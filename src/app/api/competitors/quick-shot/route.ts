@@ -63,11 +63,20 @@ function deps(): QuickShotDeps {
       // 双击/并发重试：两个请求都没查到旧截图、都往下写，后到的撞唯一索引——认领先到的那一行
       if (error?.code === '23505') {
         const id = await findShot(row.created_by, row.competitor_id, row.captured_at)
-        return id ? { id } : null
+        return id ? { id, existed: true } : null
       }
       // 只记错误码与信息（不含行内容）：线上排查「全部上传失败」时能一眼看到是缺列还是别的
       if (error) console.error('[quick-shot] insertShot', error.code, error.message)
       return null
+    },
+    backfillQuality: async (shotId, quality) => {
+      // 只补还没有档位的旧行：条件写在 update 上（原子），并发时先到的读数不会被覆盖
+      const { error } = await db
+        .from('competitor_shots')
+        .update({ quality_tier: quality.tier, quality_auto: quality.auto })
+        .eq('id', shotId)
+        .is('quality_tier', null)
+      return error ? { code: error.code ?? null, message: error.message } : null
     },
     insertReadings: async (rows) => {
       // 重试时同一读数时刻会再来一次：撞唯一约束的行直接跳过，不让整批失败、不报假的 207
