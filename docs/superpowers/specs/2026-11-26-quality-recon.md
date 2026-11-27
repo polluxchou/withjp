@@ -67,7 +67,20 @@
 - 分发 `pointerout/pointerleave/mouseout/mouseleave` 后面板与子菜单在 1.5s 内自己关闭（`row: false, radios: 0`）；不需要 Esc。
 - 全程 `document.activeElement` 保持 `BODY`，`video.paused` 一直为 false，播放时间正常前进（876.18 → 878.02）。
 - 结论：**「合成悬停 + 透明化弹层 + 读完分发离开」可行**，且满足不闪、不改画质、不抢焦点。
-- 仍待确认：选 **Auto** 时，子菜单里被勾选的 Auto 项文字是否带括号里的实际档位（如 `Auto(720p)`）。第一层行值在 Auto 时只有 `Auto`。
+- 第一层行值在 Auto 时只有 `Auto`；Auto 的实际档位要从子菜单读（见 2.8）。
+
+## 2.8 第四轮（同一脚本，画质选 Auto，无异常）
+
+- 第一层 Quality 行值：`Auto`（不带括号）。
+- 子菜单被勾选（`aria-checked="true"`）的是第一项，文字 **`Auto(360p)`**；其余项 `aria-checked="false"`，手选档位项文字就是档位本身（`Original`、`1080p60`、`720p60`、`720p`、`540p`、`360p`）。
+- 面板展开 5ms 即读到（面板当时已是展开态），子菜单 160ms 内出现；收回、焦点、视频状态同 2.7，均无异常。
+
+### 读取算法（Task 3 按此实现）
+
+1. 往 `[data-e2e="control-setting"]` 及其 `[data-e2e="player-settings"]` 祖先分发悬停事件，等面板里出现 Quality 行（最多约 1s）。
+2. 读第一层行值：命中 `original` 或 `NNNp[FF]` → `{tier, auto:false}`，结束。
+3. 行值是 `Auto`（或本地化的自动）→ 往行内 `[aria-haspopup]` 分发悬停，等 `[role="menuitemradio"]` 出现，取 `aria-checked="true"` 项的文字，解析 `Auto(<档位>)` → `{tier:<档位>, auto:true}`；括号里读不到档位 → `null`（不猜）。
+4. 读之前注入透明样式，`finally` 里分发离开事件、撤掉样式、等面板关闭；任何一步失败 → `quality: null`，其它读数照常。
 
 ## 3. 对 Task 3 实现的含义
 
