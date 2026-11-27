@@ -34,6 +34,17 @@ export interface ShotRow {
   quality_auto?: boolean | null
 }
 
+export type InsertShotResult =
+  | { id: string; existed?: boolean; failed?: undefined }
+  | { failed: { code: string | null; message: string } }
+  | null
+
+/**
+ * 库里还没有 quality_tier / quality_auto 两列（迁移还没跑）时 insert 的错误码：
+ * PostgREST 的 PGRST204（schema cache 里没这一列）、Postgres 的 42703（undefined_column）。
+ */
+const MISSING_COLUMN_CODES = new Set(['PGRST204', '42703'])
+
 export interface QuickShotDeps {
   /**
    * 校验 Bearer 令牌。三种结果必须分清：
@@ -59,8 +70,10 @@ export interface QuickShotDeps {
   ) => Promise<{ competitor_id: string; captured_at: string }[] | null>
   /**
    * existed=true：insert 撞了唯一索引（双击 / 并发重试），返回的是先到的那一行的 id，这次并没有新写入。
+   * failed：insert 被库拒掉，带上错误码与信息（不含行内容），服务层据此判断是不是「库里还没有清晰度两列」；
+   * null：别的失败（如认领不到先到的那一行），不带可判断的信息。
    */
-  insertShot: (row: ShotRow) => Promise<{ id: string; existed?: boolean } | null>
+  insertShot: (row: ShotRow) => Promise<InsertShotResult>
   /**
    * 重复认领旧行时，给「还没有档位」的旧行补上这次读到的清晰度。
    * 契约：只在旧行 quality_tier 仍为空时才写（原子的条件更新），已有档位绝不覆盖。
@@ -158,7 +171,7 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
       const uploaded = await deps.uploadImage(SHOT_BUCKET, file)
       if (uploaded.url === null) return fail(500, 'upload_failed')
 
-      const shot = await deps.insertShot({
+      const row: ShotRow = {
         competitor_id: target.id,
         image_url: uploaded.url,
         shot_on: shotOn,
@@ -167,8 +180,19 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
         captured_at: capturedAtIso,
         created_by: user.id,
         ...(quality.tier === null ? {} : { quality_tier: quality.tier, quality_auto: quality.auto }),
-      })
-      if (!shot) return fail(500, 'db_error')
+      }
+      let shot = await deps.insertShot(row)
+      // 部署顺序容错：网页先上线、迁移后跑，而扩展 0.4.0 已经在发档位——库里缺这两列时整条 insert 会被拒。
+      // 图已经传好了（不再传第二次），去掉两个质量键重插一次；档位只是附加信息，缺了不该让截图丢掉。
+      if (shot?.failed) {
+        console.error('[quick-shot] insertShot', shot.failed.code, shot.failed.message)
+        if (quality.tier !== null && shot.failed.code !== null && MISSING_COLUMN_CODES.has(shot.failed.code)) {
+          const { quality_tier: _t, quality_auto: _a, ...plain } = row
+          shot = await deps.insertShot(plain)
+          if (shot?.failed) console.error('[quick-shot] insertShot (without quality)', shot.failed.code, shot.failed.message)
+        }
+      }
+      if (!shot || shot.failed) return fail(500, 'db_error')
       shotId = shot.id
       claimedExisting = shot.existed === true
     }

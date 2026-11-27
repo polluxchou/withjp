@@ -65,9 +65,8 @@ function deps(): QuickShotDeps {
         const id = await findShot(row.created_by, row.competitor_id, row.captured_at)
         return id ? { id, existed: true } : null
       }
-      // 只记错误码与信息（不含行内容）：线上排查「全部上传失败」时能一眼看到是缺列还是别的
-      if (error) console.error('[quick-shot] insertShot', error.code, error.message)
-      return null
+      // 错误码与信息交给服务层：缺清晰度两列时它会去掉这两个键重插一次，其余情况记日志后回 500（日志不含行内容）
+      return error ? { failed: { code: error.code ?? null, message: error.message } } : null
     },
     backfillQuality: async (shotId, quality) => {
       // 只补还没有档位的旧行：条件写在 update 上（原子），并发时先到的读数不会被覆盖

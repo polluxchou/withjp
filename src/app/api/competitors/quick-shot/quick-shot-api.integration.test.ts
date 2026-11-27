@@ -459,6 +459,107 @@ test('不带清晰度字段（老扩展）→ 插入的行里没有清晰度两�
   for (const k of QUALITY_KEYS) assert.equal(k in calls.shots[0], false, k)
 })
 
+// 部署顺序容错：网页先上线、迁移后跑，扩展 0.4.0 已经在发档位。库里缺这两列时 insert 回 PGRST204 / 42703：
+// 同一张图只上传一次，去掉两个质量键重插一次，照常 201；其他错误码不重试，维持原来的 500。
+for (const code of ['PGRST204', '42703']) {
+  test(`带档位的 insert 因缺列（${code}）失败 → 去掉质量键重插一次，图只传一次，照常 201`, async () => {
+    const { deps, calls } = makeDeps({
+      insertShot: async (row) => {
+        calls.shots.push(row)
+        return 'quality_tier' in row
+          ? { failed: { code, message: "Could not find the 'quality_auto' column of 'competitor_shots'" } }
+          : { id: 'shot-retry' }
+      },
+    })
+    const logged: unknown[][] = []
+    const realError = console.error
+    console.error = (...a: unknown[]) => { logged.push(a) }
+    let r: Awaited<ReturnType<ReturnType<typeof createQuickShotHandlers>['post']>>
+    try {
+      r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+    } finally {
+      console.error = realError
+    }
+    assert.equal(r.status, 201)
+    assert.equal((r.body as { error: unknown }).error, null)
+    assert.equal((r.body as { data: { shot_id: string } }).data.shot_id, 'shot-retry')
+    assert.equal(calls.uploads, 1, '图只上传一次')
+    assert.equal(calls.shots.length, 2)
+    assert.equal(calls.shots[0].quality_tier, '720p')
+    for (const k of QUALITY_KEYS) assert.equal(k in calls.shots[1], false, k)
+    assert.equal(calls.shots[1].image_url, calls.shots[0].image_url)
+    assert.ok(calls.readings.length >= 1, '读数照常写')
+    assert.ok(logged.some((a) => a.map(String).join(' ').includes(code)), '第一次失败的错误码要进日志')
+  })
+}
+
+test('缺列重插后读数写失败 → 仍按正常口径回 207', async () => {
+  const { deps, calls } = makeDeps({
+    insertShot: async (row) => {
+      calls.shots.push(row)
+      return 'quality_tier' in row ? { failed: { code: 'PGRST204', message: 'x' } } : { id: 'shot-retry' }
+    },
+    insertReadings: async () => false,
+  })
+  const realError = console.error
+  console.error = () => {}
+  try {
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+    assert.equal(r.status, 207)
+  } finally {
+    console.error = realError
+  }
+})
+
+test('带档位的 insert 因别的错误码失败 → 不重试，维持 500 db_error', async () => {
+  const { deps, calls } = makeDeps({
+    insertShot: async (row) => { calls.shots.push(row); return { failed: { code: '23514', message: 'check violation' } } },
+  })
+  const realError = console.error
+  console.error = () => {}
+  try {
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+    assert.equal(r.status, 500)
+    assert.deepEqual(r.body, { data: null, error: 'db_error' })
+  } finally {
+    console.error = realError
+  }
+  assert.equal(calls.shots.length, 1)
+  assert.equal(calls.uploads, 1)
+  assert.equal(calls.readings.length, 0)
+})
+
+test('没带档位时 insert 因缺列失败 → 没有可去掉的键，不重试，500', async () => {
+  const { deps, calls } = makeDeps({
+    insertShot: async (row) => { calls.shots.push(row); return { failed: { code: 'PGRST204', message: 'x' } } },
+  })
+  const realError = console.error
+  console.error = () => {}
+  try {
+    const r = await createQuickShotHandlers(deps).post(postReq(OK_FIELDS()))
+    assert.equal(r.status, 500)
+  } finally {
+    console.error = realError
+  }
+  assert.equal(calls.shots.length, 1)
+})
+
+test('缺列重插也失败 → 500 db_error，只重试这一次', async () => {
+  const { deps, calls } = makeDeps({
+    insertShot: async (row) => { calls.shots.push(row); return { failed: { code: 'PGRST204', message: 'x' } } },
+  })
+  const realError = console.error
+  console.error = () => {}
+  try {
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+    assert.equal(r.status, 500)
+  } finally {
+    console.error = realError
+  }
+  assert.equal(calls.shots.length, 2)
+  assert.equal(calls.uploads, 1)
+})
+
 test('quality_tier=1080p60 / 720p60 → 原样写入，不再被当成读不到', async () => {
   for (const tier of ['1080p60', '720P60']) {
     const { deps, calls } = makeDeps()
