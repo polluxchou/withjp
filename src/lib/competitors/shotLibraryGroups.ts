@@ -4,10 +4,12 @@
 // 一场直播的截图会跨页（接口按 shot_on、captured_at 倒序分页），所以合并时同一 session_key 的图
 // 并进已有分组，不另起标题行；同一张图（id）重复出现只留一张。
 //
-// 分组顺序：先按分组所在日期倒序（与接口的 shot_on 倒序一致，翻页追加的分组不会插到已看过的内容上方），
-// 同一天里按开播时刻倒序；未归场次（没有开播时刻）的分组垫在当天最后，没有日期的排在全表最后。
-// 绝大多数场次的「所在日期」与开播时刻同序，这样排出来的就是开播时刻倒序；只有跨午夜的场次，
-// 会按它最近一张截图的日期站位。
+// 分组顺序（定案，别改回按开播时刻排）：先按分组所在日期倒序，同一天里按「组内最新一张截图的 captured_at」倒序，
+// 没有 captured_at 的分组垫在当天最后，最后以 key 字典序兜底。没有日期的分组排在全表最后。
+// 为什么不按开播时刻：接口是按 captured_at 倒序分页的，一场 08:00 开播、截图到 23:00 的直播 A 会先在第一页出现；
+// 若按开播时刻排，第二页带来的 B（20:00–21:00 开播）会排到 A 上面，插进用户已滚过的位置、永远看不到。
+// 按「最新一张截图时刻」排则与翻页同向：一个分组的最新一张在它首次出现时就已确定（后续页只带来更早的图），
+// 所以后到的分组只会排在已有分组之后——翻页只追加，不会插队。分组标题行上仍显示开播时刻（startedAt 不变）。
 import { compareQualityTier, shotQualityTier, type QualityTier } from './quality.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
@@ -45,10 +47,15 @@ function groupDay(g: ShotGroup): string | null {
   return day ?? (g.startedAt ? g.startedAt.slice(0, 10) : null)
 }
 
-const startMs = (g: ShotGroup): number | null => {
-  if (g.startedAt === null) return null
-  const t = Date.parse(g.startedAt)
-  return Number.isNaN(t) ? null : t
+/** 组内最新一张截图的 captured_at（毫秒）；一张都没有可解析的时刻时为 null。 */
+const newestMs = (g: ShotGroup): number | null => {
+  let best: number | null = null
+  for (const s of g.shots) {
+    if (s.captured_at === null) continue
+    const t = Date.parse(s.captured_at)
+    if (!Number.isNaN(t) && (best === null || t > best)) best = t
+  }
+  return best
 }
 
 function compareGroups(a: ShotGroup, b: ShotGroup): number {
@@ -59,8 +66,8 @@ function compareGroups(a: ShotGroup, b: ShotGroup): number {
     if (db === null) return -1
     return da > db ? -1 : 1
   }
-  const sa = startMs(a)
-  const sb = startMs(b)
+  const sa = newestMs(a)
+  const sb = newestMs(b)
   if (sa !== sb) {
     if (sa === null) return 1
     if (sb === null) return -1

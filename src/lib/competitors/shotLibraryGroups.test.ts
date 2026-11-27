@@ -129,24 +129,123 @@ test('未归场次键的图按 shot_on 归组', () => {
   assert.equal(g[0].startedAt, null)
 })
 
-test('分组按开播时刻倒序，不同主播的场次交错；未归场次排在对应日期位置', () => {
+test('分组按「日期、组内最新一张截图时刻」倒序，不同主播的场次交错；未归场次排在对应日期位置', () => {
   const BS = dated(B, '2026-11-20T11:00:00.000Z')
   const U19 = undated(A, '2026-11-19')
   const g = mergePage(
     [],
     page(
       [
-        shot('a1', S1.key),
+        shot('a1', S1.key, { captured_at: '2026-11-20T10:00:00.000Z' }),
         shot('u1', U19.key, { shot_on: '2026-11-19' }),
-        shot('b1', BS.key, { competitor_id: B }),
-        shot('x1', S2.key, { shot_on: '2026-11-19' }),
+        shot('b1', BS.key, { competitor_id: B, captured_at: '2026-11-20T11:30:00.000Z' }),
+        shot('x1', S2.key, { shot_on: '2026-11-19', captured_at: '2026-11-19T10:00:00.000Z' }),
       ],
       [S1, U19, BS, S2],
     ),
   )
-  // 11-20：B 11:00 开播晚于 A 09:00；11-19：有开播时刻的场在前，未归场次垫在当天最后
+  // 11-20：B 最新一张 11:30 晚于 A 的 10:00；11-19：有截图时刻的组在前，没有 captured_at 的（未归场次）垫在当天最后
   assert.deepEqual(g.map((x) => x.key), [BS.key, S1.key, S2.key, U19.key])
   assert.equal(g[0].competitorId, B)
+})
+
+// 审阅发现的问题场景：接口按 captured_at 倒序分页，若组按开播时刻排，第二页带来的 B（20:00 开播）
+// 会排到已渲染的 A（08:00 开播，但截图一直到 23:00）上面，插到用户滚动位置之上、永远看不到。
+// 决定：按「日期、组内最新一张截图的 captured_at」倒序，这与接口的翻页顺序同向，翻页只会往后追加。
+test('跨页：A（08:00 开播、截图到 23:00）先到，B（20:00–21:00）后到 → B 追加在 A 之后，已有分组相对位置不变', () => {
+  const SA = dated(A, '2026-11-20T08:00:00.000Z')
+  const SB = dated(B, '2026-11-20T20:00:00.000Z')
+  const p1 = page(
+    [
+      shot('a-2300', SA.key, { captured_at: '2026-11-20T23:00:00.000Z' }),
+      shot('a-2200', SA.key, { captured_at: '2026-11-20T22:00:00.000Z' }),
+    ],
+    [SA],
+    'c1',
+  )
+  const p2 = page(
+    [
+      shot('b-2100', SB.key, { competitor_id: B, captured_at: '2026-11-20T21:00:00.000Z' }),
+      shot('b-2000', SB.key, { competitor_id: B, captured_at: '2026-11-20T20:00:00.000Z' }),
+      shot('a-0800', SA.key, { captured_at: '2026-11-20T08:00:00.000Z' }),
+    ],
+    [SA, SB],
+  )
+  const g1 = mergePage([], p1)
+  assert.deepEqual(g1.map((x) => x.key), [SA.key])
+  const g2 = mergePage(g1, p2)
+  assert.deepEqual(g2.map((x) => x.key), [SA.key, SB.key])
+  // 已渲染的分组仍在原位置，新分组只在末尾出现
+  assert.deepEqual(g2.slice(0, g1.length).map((x) => x.key), g1.map((x) => x.key))
+  assert.deepEqual(g2[0].shots.map((s) => s.id), ['a-2300', 'a-2200', 'a-0800'])
+})
+
+test('一般性质：按接口顺序（captured_at 倒序）逐页合并，新分组永远只追加在末尾', () => {
+  const SA = dated(A, '2026-11-20T08:00:00.000Z')
+  const SB = dated(B, '2026-11-20T20:00:00.000Z')
+  const SC = dated(A, '2026-11-20T15:00:00.000Z')
+  const all = [
+    shot('1', SA.key, { captured_at: '2026-11-20T23:30:00.000Z' }),
+    shot('2', SC.key, { captured_at: '2026-11-20T21:30:00.000Z' }),
+    shot('3', SB.key, { competitor_id: B, captured_at: '2026-11-20T21:00:00.000Z' }),
+    shot('4', SA.key, { captured_at: '2026-11-20T20:00:00.000Z' }),
+    shot('5', SC.key, { captured_at: '2026-11-20T16:00:00.000Z' }),
+    shot('6', SB.key, { competitor_id: B, captured_at: '2026-11-20T15:00:00.000Z' }),
+    shot('7', 'older-session', { shot_on: '2026-11-19', captured_at: '2026-11-19T22:00:00.000Z' }),
+  ]
+  const infos = [SA, SB, SC]
+  let groups: ShotGroup[] = []
+  for (let i = 0; i < all.length; i++) {
+    const before = groups.map((x) => x.key)
+    groups = mergePage(groups, page([all[i]], infos))
+    assert.deepEqual(groups.slice(0, before.length).map((x) => x.key), before, `第 ${i + 1} 页后既有分组位置不变`)
+  }
+  assert.deepEqual(groups.map((x) => x.key), [SA.key, SC.key, SB.key, 'older-session'])
+})
+
+test('同一天里最新截图时刻相同 → 按 key 字典序定先后，结果确定', () => {
+  const SA = dated(A, '2026-11-20T08:00:00.000Z')
+  const SB = dated(B, '2026-11-20T09:00:00.000Z')
+  const t = '2026-11-20T10:00:00.000Z'
+  const shots = [shot('a', SA.key, { captured_at: t }), shot('b', SB.key, { competitor_id: B, captured_at: t })]
+  const one = mergePage([], page(shots, [SA, SB])).map((x) => x.key)
+  const two = mergePage([], page([...shots].reverse(), [SB, SA])).map((x) => x.key)
+  assert.deepEqual(one, [SA.key, SB.key].sort())
+  assert.deepEqual(two, one)
+})
+
+test('没有 captured_at 的分组排在当天有 captured_at 的分组之后；组内取最新一张（不看顺序）', () => {
+  const SA = dated(A, '2026-11-20T08:00:00.000Z')
+  const SB = dated(B, '2026-11-20T20:00:00.000Z')
+  const g = mergePage(
+    [],
+    page(
+      [
+        shot('b1', SB.key, { competitor_id: B, captured_at: null }),
+        shot('a1', SA.key, { captured_at: '2026-11-20T09:00:00.000Z' }),
+        shot('a2', SA.key, { captured_at: '2026-11-20T18:00:00.000Z' }),
+        shot('a3', SA.key, { captured_at: null }),
+      ],
+      [SA, SB],
+    ),
+  )
+  assert.deepEqual(g.map((x) => x.key), [SA.key, SB.key])
+})
+
+test('日期仍是第一排序键：较早一天里再晚的截图时刻也排在较晚一天之后', () => {
+  const SA = dated(A, '2026-11-20T08:00:00.000Z')
+  const SB = dated(B, '2026-11-19T20:00:00.000Z')
+  const g = mergePage(
+    [],
+    page(
+      [
+        shot('b1', SB.key, { competitor_id: B, shot_on: '2026-11-19', captured_at: '2026-11-20T00:30:00.000Z' }),
+        shot('a1', SA.key, { shot_on: '2026-11-20', captured_at: '2026-11-20T00:10:00.000Z' }),
+      ],
+      [SA, SB],
+    ),
+  )
+  assert.deepEqual(g.map((x) => x.key), [SA.key, SB.key])
 })
 
 test('未归场次且没有日期的分组排在最后，不报错', () => {
