@@ -1,0 +1,165 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mergePage, type ShotGroup } from './shotLibraryGroups.ts'
+import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
+import type { ShotSessionInfo } from './shotSessions.ts'
+import type { QualityTier } from './quality.ts'
+
+const A = 'comp-a'
+const B = 'comp-b'
+
+const shot = (
+  id: string,
+  sessionKey: string,
+  extra: Partial<SearchShot> = {},
+): SearchShot => ({
+  id,
+  competitor_id: A,
+  image_url: `https://img/${id}.png`,
+  shot_on: '2026-11-20',
+  tag: null,
+  caption: '',
+  sort_order: 0,
+  created_at: '2026-11-20T10:00:00Z',
+  viewer_count: null,
+  stream_started_at: null,
+  captured_at: null,
+  quality_tier: null,
+  quality_auto: null,
+  session_key: sessionKey,
+  ...extra,
+})
+
+const dated = (cid: string, startedAt: string, extra: Partial<ShotSessionInfo> = {}): ShotSessionInfo => ({
+  key: `${cid}|${startedAt}`,
+  competitorId: cid,
+  startedAt,
+  endedAt: null,
+  approxEnd: true,
+  likes: null,
+  title: '',
+  ...extra,
+})
+
+const undated = (cid: string, shotOn: string | null): ShotSessionInfo => ({
+  key: `${cid}|undated|${shotOn ?? 'none'}`,
+  competitorId: cid,
+  startedAt: null,
+  endedAt: null,
+  approxEnd: false,
+  likes: null,
+  title: '',
+})
+
+const page = (shots: SearchShot[], infos: ShotSessionInfo[], nextCursor: string | null = null): ShotSearchPage => ({
+  shots,
+  sessions: Object.fromEntries(infos.map((i) => [i.key, i])),
+  nextCursor,
+})
+
+const S1 = dated(A, '2026-11-20T09:00:00.000Z', { endedAt: '2026-11-20T12:00:00.000Z', approxEnd: false, likes: 900 })
+const S2 = dated(A, '2026-11-19T09:00:00.000Z')
+
+test('两页里同一场的图并进同一个分组，分组数不变', () => {
+  const p1 = page([shot('a1', S1.key), shot('a2', S1.key)], [S1], 'c1')
+  const p2 = page([shot('a3', S1.key), shot('b1', S2.key, { shot_on: '2026-11-19' })], [S1, S2])
+  const g1 = mergePage([], p1)
+  assert.equal(g1.length, 1)
+  const g2 = mergePage(g1, p2)
+  assert.equal(g2.length, 2)
+  assert.equal(g2[0].key, S1.key)
+  assert.deepEqual(g2[0].shots.map((s) => s.id), ['a1', 'a2', 'a3'])
+  assert.deepEqual(g2[0].info, S1)
+  assert.equal(g2[0].startedAt, S1.startedAt)
+  assert.equal(g2[0].competitorId, A)
+  assert.deepEqual(g2[1].shots.map((s) => s.id), ['b1'])
+})
+
+test('同一 id 重复出现只保留一张', () => {
+  const p1 = page([shot('a1', S1.key), shot('a1', S1.key)], [S1])
+  const g = mergePage(mergePage([], p1), page([shot('a1', S1.key), shot('a2', S1.key)], [S1]))
+  assert.deepEqual(g[0].shots.map((s) => s.id), ['a1', 'a2'])
+})
+
+test('混有 720p 与 540p 的分组按固定顺序列出档位，无未知', () => {
+  const tiers: QualityTier[] = ['540p', '720p', '540p']
+  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
+  assert.deepEqual(g[0].tiers, ['720p', '540p'])
+  assert.equal(g[0].hasUnknown, false)
+})
+
+test('四档齐全时顺序为 original、720p、540p、360p', () => {
+  const tiers: QualityTier[] = ['360p', '540p', 'original', '720p']
+  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
+  assert.deepEqual(g[0].tiers, ['original', '720p', '540p', '360p'])
+})
+
+test('有 quality_tier 为 null 的图时 hasUnknown 为真；跨页后出现的档位也并入', () => {
+  const g1 = mergePage([], page([shot('a1', S1.key)], [S1]))
+  assert.deepEqual(g1[0].tiers, [])
+  assert.equal(g1[0].hasUnknown, true)
+  const g2 = mergePage(g1, page([shot('a2', S1.key, { quality_tier: '720p' })], [S1]))
+  assert.deepEqual(g2[0].tiers, ['720p'])
+  assert.equal(g2[0].hasUnknown, true)
+})
+
+test('未归场次键的图按 shot_on 归组', () => {
+  const U20 = undated(A, '2026-11-20')
+  const U19 = undated(A, '2026-11-19')
+  const g = mergePage(
+    [],
+    page(
+      [
+        shot('u1', U20.key),
+        shot('u2', U20.key),
+        shot('u3', U19.key, { shot_on: '2026-11-19' }),
+      ],
+      [U20, U19],
+    ),
+  )
+  assert.equal(g.length, 2)
+  assert.deepEqual(g.map((x) => x.key), [U20.key, U19.key])
+  assert.deepEqual(g[0].shots.map((s) => s.id), ['u1', 'u2'])
+  assert.equal(g[0].startedAt, null)
+})
+
+test('分组按开播时刻倒序，不同主播的场次交错；未归场次排在对应日期位置', () => {
+  const BS = dated(B, '2026-11-20T11:00:00.000Z')
+  const U19 = undated(A, '2026-11-19')
+  const g = mergePage(
+    [],
+    page(
+      [
+        shot('a1', S1.key),
+        shot('u1', U19.key, { shot_on: '2026-11-19' }),
+        shot('b1', BS.key, { competitor_id: B }),
+        shot('x1', S2.key, { shot_on: '2026-11-19' }),
+      ],
+      [S1, U19, BS, S2],
+    ),
+  )
+  // 11-20：B 11:00 开播晚于 A 09:00；11-19：有开播时刻的场在前，未归场次垫在当天最后
+  assert.deepEqual(g.map((x) => x.key), [BS.key, S1.key, S2.key, U19.key])
+  assert.equal(g[0].competitorId, B)
+})
+
+test('未归场次且没有日期的分组排在最后，不报错', () => {
+  const UN = undated(A, null)
+  const g = mergePage([], page([shot('n1', UN.key, { shot_on: null }), shot('a1', S1.key)], [UN, S1]))
+  assert.deepEqual(g.map((x) => x.key), [S1.key, UN.key])
+})
+
+test('页里缺场次信息时不报错：info 为 null，主播取自截图', () => {
+  const g = mergePage([], page([shot('a1', 'orphan-key', { competitor_id: B })], []))
+  assert.equal(g.length, 1)
+  assert.equal(g[0].info, null)
+  assert.equal(g[0].competitorId, B)
+  assert.equal(g[0].startedAt, null)
+})
+
+test('不修改传入的分组数组与分组对象', () => {
+  const g1 = mergePage([], page([shot('a1', S1.key)], [S1]))
+  const snapshot = JSON.parse(JSON.stringify(g1)) as ShotGroup[]
+  mergePage(g1, page([shot('a2', S1.key, { quality_tier: '360p' })], [S1]))
+  assert.deepEqual(g1, snapshot)
+})

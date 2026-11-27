@@ -113,7 +113,7 @@ test('middleware：登录检查之后把受限帐号送回竞品首页', () => {
 
 test('后台页面里只有共享 layout 与竞品页放行受限帐号', () => {
   const APP = 'app/[locale]/(app)/'
-  const allowed = ['layout.tsx', 'competitors/page.tsx', 'competitors/live/page.tsx', 'competitors/companies/page.tsx']
+  const allowed = ['layout.tsx', 'competitors/page.tsx', 'competitors/live/page.tsx', 'competitors/companies/page.tsx', 'competitors/shots/page.tsx']
   const walk = (dir: string): string[] => readdirSync(join(SRC, dir)).flatMap((name) => {
     const rel = join(dir, name)
     if (statSync(join(SRC, rel)).isDirectory()) return walk(rel)

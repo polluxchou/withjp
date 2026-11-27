@@ -40,6 +40,7 @@ const POLICY: Record<string, Guard> = {
   'competitors/page.tsx': 'authGuard',
   'competitors/live/page.tsx': 'authGuard',
   'competitors/companies/page.tsx': 'authGuard',
+  'competitors/shots/page.tsx': 'authGuard',
   'team/org/page.tsx': 'authGuard',
   'devices/page.tsx': 'none',
   'config/changelog/page.tsx': 'none',
@@ -85,8 +86,8 @@ test('查登录的页面：检查是函数体里第一件事，在任何读库�
     }
     checked++
   }
-  // 当前盘点：requirePageUser 5（layout + 4 页）+ getUser 4 + authGuard 4。
-  assert.equal(checked, 13)
+  // 当前盘点：requirePageUser 5（layout + 4 页）+ getUser 4 + authGuard 5。
+  assert.equal(checked, 14)
 })
 
 test('本轮补上的页面都接收路由参数 locale，未登录跳回同语言登录页', () => {

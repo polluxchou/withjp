@@ -28,7 +28,7 @@ test('scopeAllows：普通成员处处放行；受限帐号只在范围对上时
 })
 
 test('pageAllowedForScope：受限帐号只能进 /competitors 及其子页', () => {
-  for (const p of ['/competitors', '/competitors/live', '/competitors/companies']) {
+  for (const p of ['/competitors', '/competitors/live', '/competitors/companies', '/competitors/shots']) {
     assert.equal(pageAllowedForScope('competitors', p), true, p)
   }
   for (const p of ['/', '/creators', '/expenses', '/competitorsx', '/config', '/team/org']) {
