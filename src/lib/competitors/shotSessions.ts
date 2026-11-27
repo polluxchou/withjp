@@ -4,7 +4,7 @@
 // 同一场的判据与 liveSessions.ts 文件头一致（那里是权威）：截图自报的开播时刻落在某条导入场次的
 // [开播 − SHOT_MATCH_TOLERANCE_MS, 下播] 内（两端都含）即属于该场——断线重连后自报的更晚开播时刻也并进来。
 // 浏览器扩展上传的截图不带自报开播时刻：此时用 captured_at 当探针、套同一判据去对导入场次（见 probeMs）。
-// 对不上的仍是「未标开播」（按 shot_on 日期成组），不按 captured_at 的间隔去合成场次。
+// 对不上的仍是「未归场次」（按 shot_on 日期成组），不按 captured_at 的间隔去合成场次。
 // 时刻统一成 toISOString() 写法再拼键，库里读回的 +00:00 写法与导入记录的写法才能对得上。
 import { SHOT_MATCH_TOLERANCE_MS, ms, type LiveSpan } from './liveSessions.ts'
 import type { CompetitorShot } from './types.ts'
@@ -24,7 +24,7 @@ export interface ShotSessionInfo {
 
 /**
  * 一张截图拿去对导入场次的探针时刻：优先自报开播时刻；读不出（没有或格式坏）时退回 captured_at；
- * 两个都读不出 → null（只能归「未标开播」）。有自报开播时 captured_at 不参与——自报的归属不因此改变。
+ * 两个都读不出 → null（只能归「未归场次」）。有自报开播时 captured_at 不参与——自报的归属不因此改变。
  */
 function probeMs(shot: Pick<CompetitorShot, 'stream_started_at' | 'captured_at'>): number | null {
   return ms(shot.stream_started_at) ?? ms(shot.captured_at)

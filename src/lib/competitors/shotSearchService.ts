@@ -126,7 +126,7 @@ export function createShotSearchService(db: ShotSearchDb) {
 
   /**
    * 本页涉及账号的导入场次，按账号分组；只取导入记录（source=history），不掺截图推断的场次。
-   * 只取与本页截图自报开播时刻窗口有交集的（见 sessionQueryWindow）：开播 ≤ to，且 下播为空（视作未结束）
+   * 只取与本页截图探针时刻窗口有交集的（探针 = 自报开播时刻，没有时用 captured_at；见 sessionQueryWindow）：开播 ≤ to，且 下播为空（视作未结束）
    * 或 下播 ≥ from 或 开播 ≥ from（后一项兜住下播早于开播的脏行：liveSpansOf 会把下播夹到不早于开播）。
    */
   async function loadHistorySpans(
@@ -203,7 +203,7 @@ export function createShotSearchService(db: ShotSearchDb) {
     if (rows.length === 0) return ok({ shots: [], sessions: {}, nextCursor })
 
     const competitorIds = Array.from(new Set(rows.map((r) => r.competitor_id)))
-    // 没有一张截图带自报开播时刻：没有可归的场次，省掉这条查询。
+    // 没有一张截图带可解析的探针时刻（自报开播时刻与 captured_at 都读不出）：没有可归的场次，省掉这条查询。
     const window = sessionQueryWindow(rows)
     let spanMap = new Map<string, LiveSpan[]>()
     if (window !== null) {
