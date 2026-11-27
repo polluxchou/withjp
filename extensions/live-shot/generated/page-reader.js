@@ -485,10 +485,16 @@ export async function readLivePage(cfg) {
     function fireAll(targets, seq) {
       for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq) } catch (e) {} } }
     }
-    // Quality 行：menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
+    function popoverOf(n) { return n && n.closest ? n.closest(POPOVER_SEL) : null }
+    function isNew(p) { return preExisting.indexOf(p) < 0 }
+    // Quality 行：在设置面板（.setting-menu）里、或在悬停之后才出现的弹层里——页面上别的菜单里长得像的行不算；
+    // menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
     function findRow() {
       var rows = doc.querySelectorAll('[role="menuitem"]') || []
       for (var i = 0; i < rows.length; i++) {
+        var inMenu = rows[i].closest ? rows[i].closest('.setting-menu') : null
+        var pop = popoverOf(rows[i])
+        if (!inMenu && !(pop && isNew(pop))) continue
         var valueNode = rows[i].querySelector('.text-UIText3')
         if (!valueNode) continue
         var value = textOf(valueNode)
@@ -564,10 +570,15 @@ export async function readLivePage(cfg) {
       var sp = r.querySelector ? r.querySelector('span.flex.justify-between') : null
       return textOf(sp) || textOf(r)
     }
+    // 子菜单的勾选项：只看悬停之后才出现的弹层、或装着我们那行 Quality 的弹层里的单选项；
+    // 不在任何弹层里的单选项，读取前就有的不算。页面上原本就勾着的别的单选项（语言菜单之类）不会被误认
     function checkedRadio() {
       var rs = radios()
       for (var i = 0; i < rs.length; i++) {
-        if (rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true') return rs[i]
+        if (!(rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true')) continue
+        var p = popoverOf(rs[i])
+        var ours = p ? (isNew(p) || (found && p.contains && p.contains(found.row))) : preRadios.indexOf(rs[i]) < 0
+        if (ours) return rs[i]
       }
       return null
     }

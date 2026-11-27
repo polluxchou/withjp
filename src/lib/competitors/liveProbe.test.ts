@@ -1334,6 +1334,34 @@ test('读取前就有一个无关的常驻弹层：不必等满 leaveMs，照常
   }
 })
 
+test('页面上原本就有一个勾选的 menuitemradio（如语言菜单）+ Auto → 仍读到 Auto(360p)，而且很快（不被它误认、不等满关闭）', async () => {
+  for (const where of ['popover', 'inline'] as const) {
+    const page = makeQualityPage({ value: 'Auto', checked: 'Auto(360p)' })
+    const lang = new QualityFakeEl(page.env, 'div', { role: 'menuitemradio', 'aria-checked': 'true' }).add(new QualityFakeEl(page.env, 'span', { class: 'flex justify-between' }, 'English'))
+    if (where === 'popover') page.body.add(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-lang' }).add(lang))
+    else page.body.add(new QualityFakeEl(page.env, 'div', { role: 'menu' }).add(lang))
+    const before = page.doc.activeElement
+    const r = await rawQualityFactory(page.win, page.doc)()
+    assert.deepEqual(r, { quality: { tier: '360p', auto: true }, panelStuck: false }, where)
+    assert.ok(page.clock.now < 1000, `${where}：读取 ${page.clock.now}ms，不该被原有勾选项拖慢`)
+    assert.equal(page.state.panelOpen, false)
+    assert.equal(page.styles().length, 0)
+    assert.equal(page.doc.activeElement, before)
+  }
+})
+
+test('原本就开着的别的弹层里有一行长得像 Quality 的 menuitem（不在 .setting-menu 里）：不认它，读我们打开的面板', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  const decoy = new QualityFakeEl(page.env, 'div', { role: 'menuitem' }).add(
+    new QualityFakeEl(page.env, 'div', { class: 'text-inherit' }, 'Quality'),
+    new QualityFakeEl(page.env, 'div', { class: 'text-UIText3' }, '1080p'),
+  )
+  page.body.children.unshift(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-other' }).add(decoy))
+  page.body.children[0]!.parent = page.body
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+})
+
 test('常驻弹层里带 menuitemradio 也一样不计入（radios 同样只看新增的）', async () => {
   const page = makeQualityPage({ value: '360p' })
   addPersistentPopover(page, true)
