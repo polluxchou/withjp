@@ -122,3 +122,12 @@ export function mergePage(groups: ShotGroup[], page: ShotSearchPage): ShotGroup[
 
   return Array.from(byKey.values()).sort(compareGroups)
 }
+
+/**
+ * 按页面上的先后顺序（分组顺序、组内顺序）找第一张不在 prevIds 里的截图 id；没有则 null。
+ * 翻页后把焦点送到第一张新加载的缩略图用：新图可能并进已有分组的末尾，不一定是最后一组。
+ */
+export function firstNewShotId(groups: readonly ShotGroup[], prevIds: ReadonlySet<string>): string | null {
+  for (const g of groups) for (const s of g.shots) if (!prevIds.has(s.id)) return s.id
+  return null
+}

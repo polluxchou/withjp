@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { lightboxDateKey, mergePage, type ShotGroup } from './shotLibraryGroups.ts'
+import { firstNewShotId, lightboxDateKey, mergePage, type ShotGroup } from './shotLibraryGroups.ts'
 import { UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
@@ -298,4 +298,13 @@ test('图里没有 quality_tier 字段（迁移前的行，值是 undefined）�
   const only = mergePage([], page([legacy], [S1]))
   assert.deepEqual(only[0].tiers, [])
   assert.equal(only[0].hasUnknown, true)
+})
+
+test('firstNewShotId：按页面顺序找第一张不在旧集合里的图（新图可能并进已有分组的末尾）', () => {
+  const g1 = mergePage([], page([shot('s1', S1.key), shot('s2', S1.key)], [S1], 'c'))
+  const prev = new Set(g1.flatMap((g) => g.shots.map((s) => s.id)))
+  const g2 = mergePage(g1, page([shot('s3', S1.key), shot('s4', S2.key, { shot_on: '2026-11-19' })], [S1, S2]))
+  assert.equal(firstNewShotId(g2, prev), 's3')
+  assert.equal(firstNewShotId(g1, prev), null)
+  assert.equal(firstNewShotId([], new Set()), null)
 })

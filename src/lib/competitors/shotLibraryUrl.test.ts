@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   DEFAULT_RANGE_DAYS,
   defaultRangeFilters,
+  defaultRangeRedirectTarget,
   needsDefaultRange,
   readFilters,
   toQuery,
@@ -125,4 +126,70 @@ test('defaultRangeFilters：含今天在内的最近 30 天，其它条件原样
   assert.deepEqual({ ...f, from: '', to: '' }, { ...base, from: '', to: '' })
   // 跨年
   assert.equal(defaultRangeFilters(base, '2027-01-10').from, '2026-12-12')
+})
+
+test('readFilters 上限：competitor 最多取前 50 个有效不重复的，超出丢掉（与接口上限一致，不会回 400）', () => {
+  const ids = Array.from({ length: 60 }, (_, i) => `${String(i).padStart(8, '0')}-1111-4111-8111-111111111111`)
+  const f = readFilters(sp(ids.map((id) => `competitor=${id}`).join('&')))
+  assert.equal(f.competitorIds.length, 50)
+  assert.deepEqual(f.competitorIds, ids.slice(0, 50))
+  // 先丢非法与重复，再数：前面混着垃圾也还是取前 50 个有效的
+  const noisy = readFilters(sp(['competitor=zzz', `competitor=${ids[0]}`, ...ids.map((id) => `competitor=${id}`)].join('&')))
+  assert.deepEqual(noisy.competitorIds, ids.slice(0, 50))
+  assert.equal(toQuery(f).getAll('competitor').length, 50)
+})
+
+test('readFilters 上限：quality 去重后最多取前 20 个', () => {
+  const raw = Array.from({ length: 30 }, (_, i) => `quality=${400 + i * 10}p`)
+  const f = readFilters(sp(raw.join('&')))
+  assert.equal(f.qualities.length, 20)
+  assert.equal(toQuery(f).getAll('quality').length, 20)
+  const dup = readFilters(sp([...raw, ...raw].join('&')))
+  assert.equal(dup.qualities.length, 20)
+})
+
+const dr = (search: string, today = '2026-11-26') => {
+  const rec: Record<string, string | string[]> = {}
+  for (const [k, v] of new URLSearchParams(search)) {
+    const prev = rec[k]
+    rec[k] = prev === undefined ? v : Array.isArray(prev) ? [...prev, v] : [prev, v]
+  }
+  return defaultRangeRedirectTarget('zh', rec, today)
+}
+
+test('defaultRangeRedirectTarget：from / to 都没有时补最近 30 天，保留语言前缀与其它参数', () => {
+  assert.equal(dr(''), '/zh/competitors/shots?from=2026-10-28&to=2026-11-26')
+  const target = dr(`competitor=${ID1}&competitor=${ID2}&children=0&quality=720p&foo=bar`)
+  assert.ok(target)
+  const [path, qs] = target.split('?')
+  assert.equal(path, '/zh/competitors/shots')
+  const q = new URLSearchParams(qs)
+  assert.deepEqual(q.getAll('competitor'), [ID1, ID2])
+  assert.equal(q.get('children'), '0')
+  assert.deepEqual(q.getAll('quality'), ['720p'])
+  assert.equal(q.get('foo'), 'bar')
+  assert.equal(q.get('from'), '2026-10-28')
+  assert.equal(q.get('to'), '2026-11-26')
+})
+
+test('defaultRangeRedirectTarget：from 或 to 任一出现（含空串 = 不限）都不跳转', () => {
+  assert.equal(dr('from='), null)
+  assert.equal(dr('to=2026-11-26'), null)
+  assert.equal(dr('from=&to='), null)
+  assert.equal(dr('from=2026-11-01'), null)
+})
+
+test('defaultRangeRedirectTarget：不会循环（目标再喂回去不再跳转），与客户端默认范围同一个函数', () => {
+  const target = dr(`competitor=${ID1}`)
+  assert.ok(target)
+  assert.equal(dr(target.split('?')[1]), null)
+  const q = new URLSearchParams(target.split('?')[1])
+  const viaClient = defaultRangeFilters(readFilters(sp(`competitor=${ID1}`)), '2026-11-26')
+  assert.deepEqual([q.get('from'), q.get('to')], [viaClient.from, viaClient.to])
+})
+
+test('defaultRangeRedirectTarget：locale 做 URL 转义，数组 / 缺省值的 searchParams 都能处理', () => {
+  assert.equal(defaultRangeRedirectTarget('en', { a: undefined, b: ['1', '2'] }, '2026-11-26'),
+    '/en/competitors/shots?b=1&b=2&from=2026-10-28&to=2026-11-26')
+  assert.equal(defaultRangeRedirectTarget('a/b', {}, '2026-11-26'), '/a%2Fb/competitors/shots?from=2026-10-28&to=2026-11-26')
 })
