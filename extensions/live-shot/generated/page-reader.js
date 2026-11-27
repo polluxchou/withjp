@@ -427,7 +427,8 @@ export async function readLivePage(cfg) {
   var SETTLE_MS = 300
   var CLEANUP_POLL_MS = 200
   var CLEANUP_MAX_MS = 10000
-  var READ_MAX_MS = 4000
+  var HOVER_MS = 2000
+  var READ_HARD_MS = 5500
   var HIDE_CSS = "[role=\"dialog\"][class*=\"tux-popover\"]{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}"
   var POPOVER_SEL = "[role=\"dialog\"][class*=\"tux-popover\"]"
   // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
@@ -462,10 +463,13 @@ export async function readLivePage(cfg) {
     var virt = 0
     function now() { return clockFn ? clockFn() : virt }
     function sleep(ms) { virt += ms; return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
-    var deadline = now() + READ_MAX_MS
-    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或总截止就停（按真实经过的时间）
+    // 悬停阶段（等面板、等子菜单）的截止；离开阶段第一段总有自己完整的 LEAVE_MS，重试那段不越过硬上界
+    var started = now()
+    var hoverDeadline = started + HOVER_MS
+    var hardDeadline = started + READ_HARD_MS
+    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或悬停阶段截止就停（按真实经过的时间）
     async function waitFor(fn, maxMs) {
-      var end = Math.min(now() + maxMs, deadline)
+      var end = Math.min(now() + maxMs, hoverDeadline)
       var v = fn()
       if (v) return v
       while (now() < end) {
@@ -554,10 +558,12 @@ export async function readLivePage(cfg) {
       var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
       if (r >= 0) preRadios.splice(r, 1)
     }
-    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs、不越过总截止。
+    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs（至少 floorMs），超出 floorMs 的部分不越过硬上界。
     // 到点时弹层已经不在（只是还没连续够 settleMs）也算关了：没有可见的东西要藏
-    async function waitGone(settleMs, maxMs) {
-      var end = Math.min(now() + maxMs, deadline)
+    // floorMs：这段等待至少有这么久（悬停阶段拖得再久也吃不掉），其余部分不越过硬上界
+    async function waitGone(settleMs, maxMs, floorMs) {
+      var t0 = now()
+      var end = Math.max(t0 + floorMs, Math.min(t0 + maxMs, hardDeadline))
       var calmSince = null
       for (;;) {
         if (popoversGone()) {
@@ -663,12 +669,12 @@ export async function readLivePage(cfg) {
           var settle = found ? 0 : SETTLE_MS
           fireAll([inner], LEAVE)
           fireAll(targets, LEAVE)
-          var gone = await waitGone(settle, LEAVE_MS)
+          var gone = await waitGone(settle, LEAVE_MS, LEAVE_MS)
           if (!gone) {
             fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
             fireAll(targets, LEAVE)
             fireAll([doc.body || doc.documentElement], MOVE_AWAY)
-            gone = await waitGone(settle, RETRY_LEAVE_MS)
+            gone = await waitGone(settle, RETRY_LEAVE_MS, 0)
           }
           if (!gone) stuck = true
         }

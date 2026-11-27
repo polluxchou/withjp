@@ -538,8 +538,9 @@ export function clipSource(): string {
 
 /**
  * 画质读取的等待预算（毫秒）。每一段等待都按**真实经过的时间**计（页面里的 performance.now()，
- * 没有就用 Date.now()），而且整次读取另有一个总截止时刻 = 开始读取 + QUALITY_READ_MAX_MS，所有等待都不越过它：
- * 页面卡顿、后台标签页被节流、计时器迟到时，读取照样在截止时刻前后结束（最多迟一个迟到的轮询）。
+ * 没有就用 Date.now()）：悬停阶段截止在开始后 panelMs + submenuMs，离开阶段第一段总有完整的 leaveMs，
+ * 其余不越过硬上界 QUALITY_READ_HARD_MS。页面卡顿、后台标签页被节流、计时器迟到时，读取照样在截止前后结束
+ * （最多迟一个迟到的轮询），不会因为「数轮询次数」被拖到十几秒。
  */
 export const QUALITY_WAIT = {
   /** 轮询间隔 */
@@ -560,8 +561,16 @@ export const QUALITY_WAIT = {
   cleanupMaxMs: 10_000,
 } as const
 
-/** 整次读取的总截止（从开始读取算起）：四段等待之和。读不到、卡住时 popup 最多被它拖这么久。 */
+/** 正常时钟下整次读取的上界（从开始读取算起）：四段等待之和。计时器严重迟到时见 QUALITY_READ_HARD_MS。 */
 export const QUALITY_READ_MAX_MS = QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs
+
+/**
+ * 硬上界（从开始读取算起）= QUALITY_READ_MAX_MS + leaveMs = 5.5s。
+ * 悬停阶段（等面板、等子菜单）只在开始后 panelMs + submenuMs 之内；离开阶段的第一段等待**总有自己完整的 leaveMs**，
+ * 悬停阶段被迟到的计时器拖得再久也吃不掉它（否则正常收起会被误判成卡住）；重试那一段不越过这个硬上界。
+ * 正常时钟下最坏仍是 QUALITY_READ_MAX_MS（4s）；计时器严重迟到时最坏约 5.5s（再加最后一个迟到的轮询）。
+ */
+export const QUALITY_READ_HARD_MS = QUALITY_READ_MAX_MS + QUALITY_WAIT.leaveMs
 
 /** 设置面板与子菜单的弹层选择器（floating-ui 弹层，类名含 tux-popover）。 */
 export const QUALITY_POPOVER_SELECTOR = '[role="dialog"][class*="tux-popover"]'
@@ -590,7 +599,8 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
   var SETTLE_MS = ${QUALITY_WAIT.settleMs}
   var CLEANUP_POLL_MS = ${QUALITY_WAIT.cleanupPollMs}
   var CLEANUP_MAX_MS = ${QUALITY_WAIT.cleanupMaxMs}
-  var READ_MAX_MS = ${QUALITY_READ_MAX_MS}
+  var HOVER_MS = ${QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs}
+  var READ_HARD_MS = ${QUALITY_READ_HARD_MS}
   var HIDE_CSS = ${JSON.stringify(QUALITY_HIDE_CSS)}
   var POPOVER_SEL = ${JSON.stringify(QUALITY_POPOVER_SELECTOR)}
   // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
@@ -625,10 +635,13 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
     var virt = 0
     function now() { return clockFn ? clockFn() : virt }
     function sleep(ms) { virt += ms; return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
-    var deadline = now() + READ_MAX_MS
-    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或总截止就停（按真实经过的时间）
+    // 悬停阶段（等面板、等子菜单）的截止；离开阶段第一段总有自己完整的 LEAVE_MS，重试那段不越过硬上界
+    var started = now()
+    var hoverDeadline = started + HOVER_MS
+    var hardDeadline = started + READ_HARD_MS
+    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或悬停阶段截止就停（按真实经过的时间）
     async function waitFor(fn, maxMs) {
-      var end = Math.min(now() + maxMs, deadline)
+      var end = Math.min(now() + maxMs, hoverDeadline)
       var v = fn()
       if (v) return v
       while (now() < end) {
@@ -717,10 +730,12 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
       if (r >= 0) preRadios.splice(r, 1)
     }
-    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs、不越过总截止。
+    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs（至少 floorMs），超出 floorMs 的部分不越过硬上界。
     // 到点时弹层已经不在（只是还没连续够 settleMs）也算关了：没有可见的东西要藏
-    async function waitGone(settleMs, maxMs) {
-      var end = Math.min(now() + maxMs, deadline)
+    // floorMs：这段等待至少有这么久（悬停阶段拖得再久也吃不掉），其余部分不越过硬上界
+    async function waitGone(settleMs, maxMs, floorMs) {
+      var t0 = now()
+      var end = Math.max(t0 + floorMs, Math.min(t0 + maxMs, hardDeadline))
       var calmSince = null
       for (;;) {
         if (popoversGone()) {
@@ -826,12 +841,12 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
           var settle = found ? 0 : SETTLE_MS
           fireAll([inner], LEAVE)
           fireAll(targets, LEAVE)
-          var gone = await waitGone(settle, LEAVE_MS)
+          var gone = await waitGone(settle, LEAVE_MS, LEAVE_MS)
           if (!gone) {
             fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
             fireAll(targets, LEAVE)
             fireAll([doc.body || doc.documentElement], MOVE_AWAY)
-            gone = await waitGone(settle, RETRY_LEAVE_MS)
+            gone = await waitGone(settle, RETRY_LEAVE_MS, 0)
           }
           if (!gone) stuck = true
         }

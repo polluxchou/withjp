@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_POPOVER_SELECTOR, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
+import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_POPOVER_SELECTOR, QUALITY_READ_HARD_MS, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
 import { parseQualityTier } from './quality.ts'
 import { FakeEl as QualityFakeEl, FakeEvent, type QualityPage, type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
 
@@ -1245,6 +1245,21 @@ test('两次读取重叠（第一次卡住后清理轮询还在跑、或两次�
 })
 
 // ---- 真实截止：计时器迟到时也按真实经过的时间收手 --------------------------------
+
+test('悬停阶段被迟到的计时器拖过了 4s：离开阶段仍有自己的 leaveMs，面板正常收起就不算卡住', async () => {
+  // 每个计时器迟到 90 倍：第一次 50ms 轮询要 4.5s 才回来，面板在那时才被看到
+  const page = makeQualityPage({ value: '720p', lateness: 90, panelDelay: 1, closeDelay: 1 })
+  const r = await rawQualityFactory(page.win, page.doc)()
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: false })
+  assert.equal(page.styles().length, 0, '正常收起，样式立刻撤掉')
+  assert.equal(page.state.leaveRounds, 1, '一轮离开就够，不必重试')
+  await assertNeverExposed(page)
+})
+
+test('QUALITY_READ_HARD_MS：正常上界再加一段 leaveMs 的离开保底，且弹窗 8s 时限之内', () => {
+  assert.equal(QUALITY_READ_HARD_MS, QUALITY_READ_MAX_MS + QUALITY_WAIT.leaveMs)
+  assert.ok(QUALITY_READ_HARD_MS < 8000)
+})
 
 test('计时器全都迟到 5 倍（卡顿页面 / 后台标签页）：读取仍在总截止前后结束，并收尾干净', async () => {
   const slack = QUALITY_WAIT.pollMs * 5
