@@ -70,13 +70,25 @@ export function compareQualityFilter(a: QualityFilter, b: QualityFilter): number
  * 筛选条上的清晰度选项：常驻的已知档位 + 未知，再并入已选中、却不在已知列表里的档位
  * （例如分享链接里的 quality=480p），免得它们既看不见也取消不掉、条件悄悄丢失。
  */
-export function qualityFilterOptions(selected: readonly QualityFilter[]): QualityFilter[] {
+export function qualityFilterOptions(selected: readonly QualityFilter[], seen: readonly QualityFilter[] = []): QualityFilter[] {
   const all: QualityFilter[] = [...KNOWN_QUALITY_TIERS, 'unknown']
-  for (const q of selected) if (!all.includes(q)) all.push(q)
+  // seen：本次会话里选过的非常驻档位。取消选中后它还留在条上，可以再点回来，不会点一下就消失。
+  for (const q of [...selected, ...seen]) if (!all.includes(q)) all.push(q)
   return all.sort(compareQualityFilter)
 }
 
+/**
+ * 把当前已选中的非常驻档位记进 seen（常驻档位与 unknown 本来就在条上，不记）。
+ * 没有新增时原样返回传入的 seen（同一个引用），方便 React 的 setState 判定「没变」而不重渲染。不改入参。
+ */
+export function rememberOffListQualities(seen: readonly QualityFilter[], selected: readonly QualityFilter[]): readonly QualityFilter[] {
+  const add = selected.filter((q) => q !== 'unknown' && !KNOWN_QUALITY_TIERS.includes(q) && !seen.includes(q))
+  return add.length === 0 ? seen : [...seen, ...add]
+}
+
 export type QualityLabelKey = 'qualityOriginal' | 'qualityUnknown'
+/** qualityDisplayWithAuto 还会用到的文案键（「自动」）。 */
+export type QualityDisplayKey = QualityLabelKey | 'qualityAuto'
 
 /**
  * 需要翻译的档位才有文案键：original 与未知（null）。其它档位（720p、1080p60……）返回 null，
@@ -92,6 +104,20 @@ export function qualityLabelKey(tier: QualityTier | null | undefined): QualityLa
 export function qualityDisplay(tier: QualityTier | null | undefined, translate: (key: QualityLabelKey) => string): string {
   const key = qualityLabelKey(tier)
   return key === null ? (tier as QualityTier) : translate(key)
+}
+
+/**
+ * 带「自动」标记的显示文字：`quality_auto === true` 且档位读到了时是「720p · 自动」，
+ * 其余（false / null / 字段缺失 / 档位未知）与 qualityDisplay 完全一致。
+ * 只在灯箱与悬停 / 读屏文字里用；缩略图角标仍只显示档位，不堆字。
+ */
+export function qualityDisplayWithAuto(
+  tier: QualityTier | null | undefined,
+  auto: boolean | null | undefined,
+  translate: (key: QualityDisplayKey) => string,
+): string {
+  const base = qualityDisplay(tier, translate)
+  return auto === true && tier != null ? `${base} · ${translate('qualityAuto')}` : base
 }
 
 /**

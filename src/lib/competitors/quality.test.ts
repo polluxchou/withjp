@@ -8,8 +8,10 @@ import {
   parseQualityAuto,
   parseShotQuality,
   qualityDisplay,
+  qualityDisplayWithAuto,
   qualityFilterOptions,
   qualityLabelKey,
+  rememberOffListQualities,
   shotQualityTier,
   withShotQuality,
 } from './quality.ts'
@@ -152,4 +154,51 @@ test('withShotQuality：补齐缺失的两个字段为 null，已有的保持不
   const kept = withShotQuality({ id: 'y', quality_tier: '720p', quality_auto: true })
   assert.equal(kept.quality_tier, '720p')
   assert.equal(kept.quality_auto, true)
+})
+
+test('qualityFilterOptions(selected, seen)：取消选中后，本次会话里选过的非常驻档位仍留着，可以再点回来', () => {
+  // 刚取消 480p：selected 里已经没有，但 seen 记得
+  const opts = qualityFilterOptions([], ['480p'])
+  assert.ok(opts.includes('480p'))
+  assert.deepEqual(opts, qualityFilterOptions(['480p']))
+  // seen 与 selected 重叠不重复；常驻档位与 unknown 不会因为在 seen 里而重复
+  assert.equal(qualityFilterOptions(['480p'], ['480p', '720p', 'unknown']).filter((q) => q === '480p').length, 1)
+  assert.equal(qualityFilterOptions([], ['720p', 'unknown']).length, KNOWN_QUALITY_TIERS.length + 1)
+  // 排序仍然确定，unknown 垫底
+  assert.equal(qualityFilterOptions([], ['1440p', '480p']).at(-1), 'unknown')
+  assert.deepEqual(
+    qualityFilterOptions([], ['480p', '1440p']).filter((q) => !KNOWN_QUALITY_TIERS.includes(q)),
+    ['1440p', '480p', 'unknown'],
+  )
+})
+
+test('rememberOffListQualities：只记不在常驻列表里的已选档位；没有新增时返回同一个引用', () => {
+  const empty: readonly string[] = []
+  assert.equal(rememberOffListQualities(empty, []), empty)
+  // 常驻档位与 unknown 不记
+  assert.equal(rememberOffListQualities(empty, ['720p', 'original', 'unknown']), empty)
+  const seen = rememberOffListQualities(empty, ['480p', '720p'])
+  assert.deepEqual(seen, ['480p'])
+  // 已记过的不重复，且返回原引用（便于 setState 判断不变）
+  assert.equal(rememberOffListQualities(seen, ['480p']), seen)
+  // 取消选中（selected 变空）不会忘掉
+  assert.equal(rememberOffListQualities(seen, []), seen)
+  // 新增的追加，不改入参
+  const more = rememberOffListQualities(seen, ['1440p', '480p'])
+  assert.deepEqual(more, ['480p', '1440p'])
+  assert.deepEqual(seen, ['480p'])
+})
+
+test('qualityDisplayWithAuto：auto === true 且有档位时是「档位 · 自动」；false / null / 缺失 / 未知档位不加', () => {
+  const tr = (k: string) => `<${k}>`
+  assert.equal(qualityDisplayWithAuto('720p', true, tr), '720p · <qualityAuto>')
+  assert.equal(qualityDisplayWithAuto('original', true, tr), '<qualityOriginal> · <qualityAuto>')
+  assert.equal(qualityDisplayWithAuto('720p', false, tr), '720p')
+  assert.equal(qualityDisplayWithAuto('720p', null, tr), '720p')
+  assert.equal(qualityDisplayWithAuto('720p', undefined, tr), '720p')
+  // 档位未知时 auto 没有意义（库里也恒为 null），即使传了 true 也只显示「未知」
+  assert.equal(qualityDisplayWithAuto(null, true, tr), '<qualityUnknown>')
+  assert.equal(qualityDisplayWithAuto(undefined, true, tr), '<qualityUnknown>')
+  // 与 qualityDisplay 一致的部分
+  assert.equal(qualityDisplayWithAuto('1080p60', undefined, tr), qualityDisplay('1080p60', tr))
 })

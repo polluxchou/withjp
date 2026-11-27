@@ -11,6 +11,7 @@
 // 按「最新一张截图时刻」排则与翻页同向：一个分组的最新一张在它首次出现时就已确定（后续页只带来更早的图），
 // 所以后到的分组只会排在已有分组之后——翻页只追加，不会插队。分组标题行上仍显示开播时刻（startedAt 不变）。
 import { compareQualityTier, shotQualityTier, type QualityTier } from './quality.ts'
+import { UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 
@@ -75,6 +76,16 @@ function compareGroups(a: ShotGroup, b: ShotGroup): number {
   }
   // 兜底：键的字典序，保证排序结果确定。
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+}
+
+/**
+ * 灯箱的 dateKey（下载压缩包名等的日期兜底）：取被点开那张自己的 shot_on。
+ * 一场直播可能跨午夜，组内最新一张的日期不是被点那张的日期；找不到该 id 时才退回组内第一张，
+ * 都没有日期则为 UNDATED_KEY。
+ */
+export function lightboxDateKey(shots: readonly Pick<SearchShot, 'id' | 'shot_on'>[], shotId: string): string {
+  const clicked = shots.find((s) => s.id === shotId) ?? shots[0]
+  return clicked?.shot_on ?? UNDATED_KEY
 }
 
 /**

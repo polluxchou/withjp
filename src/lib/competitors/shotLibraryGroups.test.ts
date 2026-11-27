@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mergePage, type ShotGroup } from './shotLibraryGroups.ts'
+import { lightboxDateKey, mergePage, type ShotGroup } from './shotLibraryGroups.ts'
+import { UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 import type { QualityTier } from './quality.ts'
@@ -267,6 +268,24 @@ test('不修改传入的分组数组与分组对象', () => {
   const snapshot = JSON.parse(JSON.stringify(g1)) as ShotGroup[]
   mergePage(g1, page([shot('a2', S1.key, { quality_tier: '360p' })], [S1]))
   assert.deepEqual(g1, snapshot)
+})
+
+test('lightboxDateKey：取被点开那张自己的 shot_on，不取组内最新一张的（跨午夜的一场不会串日期）', () => {
+  // 一场直播跨午夜：组内最新（排在最前）的一张是 11-21，被点的是 11-20 的
+  const shots = [
+    shot('n1', S1.key, { shot_on: '2026-11-21' }),
+    shot('o1', S1.key, { shot_on: '2026-11-20' }),
+  ]
+  assert.equal(lightboxDateKey(shots, 'o1'), '2026-11-20')
+  assert.equal(lightboxDateKey(shots, 'n1'), '2026-11-21')
+})
+
+test('lightboxDateKey：被点的图没有日期 → UNDATED_KEY；找不到 id → 退回组内第一张的日期，再没有则 UNDATED_KEY', () => {
+  const shots = [shot('n1', S1.key, { shot_on: '2026-11-21' }), shot('u1', S1.key, { shot_on: null })]
+  assert.equal(lightboxDateKey(shots, 'u1'), UNDATED_KEY)
+  assert.equal(lightboxDateKey(shots, 'gone'), '2026-11-21')
+  assert.equal(lightboxDateKey([], 'x'), UNDATED_KEY)
+  assert.equal(lightboxDateKey([shot('u1', S1.key, { shot_on: null })], 'gone'), UNDATED_KEY)
 })
 
 test('图里没有 quality_tier 字段（迁移前的行，值是 undefined）按未知算：hasUnknown 为真，tiers 里不出现 undefined', () => {
