@@ -49,7 +49,18 @@ test('parseShotSearchQuery：quality 可重复，含 unknown，去重', () => {
   const r = q('quality=unknown&quality=720p&quality=720p')
   assert.ok(r.ok)
   assert.deepEqual(r.filters.qualities, ['unknown', '720p'])
-  assert.equal(q('quality=1080p').ok, false)
+  assert.equal(q('quality=1080p').ok, true)
+})
+
+test('parseShotSearchQuery：quality 认带帧率的档位并规范化；格式不对仍回 invalid quality', () => {
+  const r = q('quality=1080p60&quality=720P60&quality=original&quality=UNKNOWN')
+  assert.ok(r.ok)
+  assert.deepEqual(r.filters.qualities, ['1080p60', '720p60', 'original', 'unknown'])
+  for (const bad of ['4k', 'auto', '720p%2060', '0p', '12345p', '', '720p;drop']) {
+    const x = q(`quality=${bad}`)
+    assert.equal(x.ok, false, bad)
+    if (!x.ok) assert.equal(x.error, 'invalid quality')
+  }
 })
 
 test('parseShotSearchQuery：competitor 可重复、须是 uuid；children=0 关闭子账号', () => {

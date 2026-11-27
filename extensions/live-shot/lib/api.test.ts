@@ -212,6 +212,10 @@ test('upload：auto 为 false 也如实带上；auto 没读到只带档位', asy
   const f2 = f.calls[1].init.body as FormData
   assert.equal(f2.get('quality_tier'), '360p')
   assert.equal(f2.has('quality_auto'), false)
+  await api.upload({ blob: new Blob([], { type: 'image/webp' }), handle: 'a', reading: { ...EMPTY_READING, quality: { tier: '1080p60', auto: false } } })
+  const f3 = f.calls[2].init.body as FormData
+  assert.equal(f3.get('quality_tier'), '1080p60')
+  assert.equal(f3.get('quality_auto'), 'false')
 })
 
 test('upload：清晰度缺失（没有 quality / null / 档位读不到）→ 表单不含这两个键', async () => {

@@ -57,21 +57,15 @@ export function coLiveLine(status, coLive) {
 }
 
 // 确认页上的清晰度一行：读到了写档位（自动档加 Auto），没读到写「未知」。只是提示，不拦上传。
-// 用 switch 而不是对象查表：避免 'toString' 这类原型键被当成档位。
+// 档位集合因直播间而异（720p、1080p60……），所以只认格式：original，或「高度p[帧率]」；
+// 与后台 parseQualityTier / DB check 同一个形状。非字符串（含 'toString' 这类原型键）一律当没读到。
+const QUALITY_TIER_RE = /^(?:original|\d{3,4}p(?:\d{2,3})?)$/
+
 export function qualityLine(quality) {
-  const tier = quality && typeof quality === 'object' ? quality.tier : null
-  let label = null
-  switch (tier) {
-    case 'original':
-      label = 'Original'
-      break
-    case '720p':
-    case '540p':
-    case '360p':
-      label = tier
-      break
-  }
-  if (!label) return { text: '清晰度 未知', tone: '' }
+  const raw = quality && typeof quality === 'object' ? quality.tier : null
+  const tier = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (!QUALITY_TIER_RE.test(tier)) return { text: '清晰度 未知', tone: '' }
+  const label = tier === 'original' ? 'Original' : tier
   return { text: `清晰度 ${label}${quality.auto === true ? '（Auto）' : ''}`, tone: 'ok' }
 }
 

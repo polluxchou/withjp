@@ -359,7 +359,7 @@ test('非法游标 → 400，不查库', async () => {
   assert.equal(t.queries.length, 0)
 })
 
-for (const qs of ['competitor=not-a-uuid', 'from=2026-02-30', 'from=2026-11-10&to=2026-11-01', 'quality=1080p', 'children=maybe']) {
+for (const qs of ['competitor=not-a-uuid', 'from=2026-02-30', 'from=2026-11-10&to=2026-11-01', 'quality=4k', 'children=maybe']) {
   test(`非法参数 ${qs} → 400，不查库`, async () => {
     const t = setup({ competitor_shots: [shot(1)] })
     const r = await t.get(qs)
@@ -422,6 +422,28 @@ test('quality 选具体档位：只返回这些档位，不含档位为空的行
 test('quality 混选 unknown 与具体档位：并集', async () => {
   const t = setup({ competitor_shots: QUALITY_ROWS() })
   assert.deepEqual(idsOf(pageOf((await t.get('quality=unknown&quality=540p')).body)), q([3, 4, 5]))
+})
+
+test('quality 认带帧率的档位（1080p60 / 720p60），与 720p 互不混淆', async () => {
+  const t = setup({
+    competitor_shots: [
+      shot(1, { shot_on: '2026-11-05', quality_tier: '1080p60' }),
+      shot(2, { shot_on: '2026-11-04', quality_tier: '720p60' }),
+      shot(3, { shot_on: '2026-11-03', quality_tier: '720p' }),
+      shot(4, { shot_on: '2026-11-02', quality_tier: null }),
+    ],
+  })
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=1080p60')).body)), q([1]))
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=720p')).body)), q([3]))
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=720P60&quality=unknown')).body)), q([2, 4]))
+})
+
+test('quality 格式不对 → 400 invalid quality', async () => {
+  const t = setup({ competitor_shots: QUALITY_ROWS() })
+  for (const bad of ['4k', 'auto', '0p', '12345p']) {
+    const r = await t.get(`quality=${bad}`)
+    assert.equal(r.status, 400, bad)
+  }
 })
 
 test('清晰度过滤与游标同时存在时是 AND（两次 .or() 都生效）', async () => {

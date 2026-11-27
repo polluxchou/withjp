@@ -3,15 +3,40 @@
  * 纯函数，采集入库、上传接口与界面共用；非法输入一律回 null，不抛。
  */
 
-export const QUALITY_TIERS = ['original', '720p', '540p', '360p'] as const
+/**
+ * 已通过 parseQualityTier 校验的档位文字：`original`，或「高度p」「高度p帧率」（如 720p、1080p60）。
+ * 档位集合因直播间而异，所以不做封闭枚举，只认格式（与迁移里的 check 约束同一个正则）。
+ */
+export type QualityTier = string
 
-export type QualityTier = (typeof QUALITY_TIERS)[number]
+/** 与 DB check 约束 `^(original|[0-9]{3,4}p([0-9]{2,3})?)$` 一致。 */
+const TIER_RE = /^(?:original|(\d{3,4})p(\d{2,3})?)$/
 
-/** 只认四档；大小写与首尾空白规范化，其余（含非字符串）为 null。 */
+/** 筛选项里常驻的已知档位，自高到低有序；其它读到过的档位按 compareQualityTier 补进去。 */
+export const KNOWN_QUALITY_TIERS: readonly QualityTier[] = ['original', '1080p60', '720p60', '720p', '540p', '360p']
+
+/** 认 original 与「高度p[帧率]」格式；大小写与首尾空白规范化，其余（含非字符串、auto、4k）为 null。 */
 export function parseQualityTier(raw: unknown): QualityTier | null {
   if (typeof raw !== 'string') return null
   const v = raw.trim().toLowerCase()
-  return (QUALITY_TIERS as readonly string[]).includes(v) ? (v as QualityTier) : null
+  return TIER_RE.test(v) ? v : null
+}
+
+/**
+ * 档位排序：original 最前；其余按高度降序；同高度时带帧率的排在不带帧率的前面，都带则帧率降序
+ * （如 1080p60、720p60、720p）。入参应为已校验档位；不合格式的排最后并按字典序，保证结果确定。
+ */
+export function compareQualityTier(a: QualityTier, b: QualityTier): number {
+  const rank = (t: QualityTier): [number, number, number] => {
+    if (t === 'original') return [0, 0, 0]
+    const m = TIER_RE.exec(t)
+    if (!m || !m[1]) return [2, 0, 0]
+    return [1, -Number(m[1]), m[2] ? -Number(m[2]) : 1]
+  }
+  const ra = rank(a)
+  const rb = rank(b)
+  for (let i = 0; i < 3; i++) if (ra[i] !== rb[i]) return ra[i] < rb[i] ? -1 : 1
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 /** 是否为「自动」档位：认 true/false 与 'true'/'false'/'1'/'0'，其余 null。 */
@@ -30,20 +55,40 @@ export function parseShotQuality(tier: unknown, auto: unknown): { tier: QualityT
   return t === null ? { tier: null, auto: null } : { tier: t, auto: parseQualityAuto(auto) }
 }
 
-export type QualityLabelKey = 'qualityOriginal' | 'quality720' | 'quality540' | 'quality360' | 'qualityUnknown'
+/** 清晰度筛选值：已校验的档位文字，或 'unknown'（quality_tier 为空）。 */
+export type QualityFilter = QualityTier | 'unknown'
 
-/** 档位对应的 i18n 文案键；未知（null）走 qualityUnknown。 */
-export function qualityLabelKey(tier: QualityTier | null): QualityLabelKey {
-  switch (tier) {
-    case 'original':
-      return 'qualityOriginal'
-    case '720p':
-      return 'quality720'
-    case '540p':
-      return 'quality540'
-    case '360p':
-      return 'quality360'
-    default:
-      return 'qualityUnknown'
-  }
+/** 筛选项的排序：档位按 compareQualityTier，未知垫底。 */
+export function compareQualityFilter(a: QualityFilter, b: QualityFilter): number {
+  if (a === b) return 0
+  if (a === 'unknown') return 1
+  if (b === 'unknown') return -1
+  return compareQualityTier(a, b)
+}
+
+/**
+ * 筛选条上的清晰度选项：常驻的已知档位 + 未知，再并入已选中、却不在已知列表里的档位
+ * （例如分享链接里的 quality=480p），免得它们既看不见也取消不掉、条件悄悄丢失。
+ */
+export function qualityFilterOptions(selected: readonly QualityFilter[]): QualityFilter[] {
+  const all: QualityFilter[] = [...KNOWN_QUALITY_TIERS, 'unknown']
+  for (const q of selected) if (!all.includes(q)) all.push(q)
+  return all.sort(compareQualityFilter)
+}
+
+export type QualityLabelKey = 'qualityOriginal' | 'qualityUnknown'
+
+/**
+ * 需要翻译的档位才有文案键：original 与未知（null）。其它档位（720p、1080p60……）返回 null，
+ * 调用方直接显示档位文字，见 qualityDisplay。
+ */
+export function qualityLabelKey(tier: QualityTier | null): QualityLabelKey | null {
+  if (tier === null) return 'qualityUnknown'
+  return tier === 'original' ? 'qualityOriginal' : null
+}
+
+/** 档位的显示文字：original / 未知走 i18n（translate），其余原样显示档位。徽章、筛选项、分组标题共用。 */
+export function qualityDisplay(tier: QualityTier | null, translate: (key: QualityLabelKey) => string): string {
+  const key = qualityLabelKey(tier)
+  return key === null ? (tier as QualityTier) : translate(key)
 }

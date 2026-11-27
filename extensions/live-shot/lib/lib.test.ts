@@ -228,6 +228,12 @@ test('qualityLine：读到了写档位，自动档加 Auto；读不到写「未�
   assert.deepEqual(qualityLine({ tier: '720p', auto: false }), { text: '清晰度 720p', tone: 'ok' })
   assert.deepEqual(qualityLine({ tier: 'original', auto: null }), { text: '清晰度 Original', tone: 'ok' })
   assert.deepEqual(qualityLine({ tier: '540p', auto: true }), { text: '清晰度 540p（Auto）', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '1080p60', auto: false }), { text: '清晰度 1080p60', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '720p60', auto: true }), { text: '清晰度 720p60（Auto）', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: ' 720P60 ', auto: null }), { text: '清晰度 720p60', tone: 'ok' })
+  for (const tier of ['4k', 'auto', '720p 60', '0p', '12345p', '']) {
+    assert.deepEqual(qualityLine({ tier, auto: true }), { text: '清晰度 未知', tone: '' }, tier)
+  }
   for (const q of [null, undefined, { tier: null, auto: true }, { tier: 'toString', auto: false }, { tier: 5, auto: null }]) {
     assert.deepEqual(qualityLine(q), { text: '清晰度 未知', tone: '' })
   }

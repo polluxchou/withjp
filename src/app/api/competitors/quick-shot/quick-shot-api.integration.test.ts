@@ -453,14 +453,26 @@ test('不带清晰度字段（老扩展）→ 两列 null，照常 201', async (
   assert.equal(calls.shots[0].quality_auto, null)
 })
 
-test('quality_tier=1080p（越界）→ 两列 null，仍 201，截图照常写入', async () => {
-  const { deps, calls } = makeDeps()
-  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '1080p', quality_auto: 'true' }))
-  assert.equal(r.status, 201)
-  assert.equal(calls.uploads, 1)
-  assert.equal(calls.shots.length, 1)
-  assert.equal(calls.shots[0].quality_tier, null)
-  assert.equal(calls.shots[0].quality_auto, null)
+test('quality_tier=1080p60 / 720p60 → 原样写入，不再被当成读不到', async () => {
+  for (const tier of ['1080p60', '720P60']) {
+    const { deps, calls } = makeDeps()
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: tier, quality_auto: 'false' }))
+    assert.equal(r.status, 201)
+    assert.equal(calls.shots[0].quality_tier, tier.toLowerCase())
+    assert.equal(calls.shots[0].quality_auto, false)
+  }
+})
+
+test('quality_tier 格式不对（4k / auto / 720p 60 / 0p / 12345p）→ 两列 null，仍 201，截图照常写入', async () => {
+  for (const tier of ['4k', 'auto', '720p 60', '0p', '12345p']) {
+    const { deps, calls } = makeDeps()
+    const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: tier, quality_auto: 'true' }))
+    assert.equal(r.status, 201, tier)
+    assert.equal(calls.uploads, 1)
+    assert.equal(calls.shots.length, 1)
+    assert.equal(calls.shots[0].quality_tier, null)
+    assert.equal(calls.shots[0].quality_auto, null)
+  }
 })
 
 test('档位合法但 quality_auto 乱写 → auto 为 null，档位保留，仍 201', async () => {

@@ -81,17 +81,23 @@ test('同一 id 重复出现只保留一张', () => {
   assert.deepEqual(g[0].shots.map((s) => s.id), ['a1', 'a2'])
 })
 
-test('混有 720p 与 540p 的分组按固定顺序列出档位，无未知', () => {
+test('混有 720p 与 540p 的分组按高度降序列出档位，无未知', () => {
   const tiers: QualityTier[] = ['540p', '720p', '540p']
   const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
   assert.deepEqual(g[0].tiers, ['720p', '540p'])
   assert.equal(g[0].hasUnknown, false)
 })
 
-test('四档齐全时顺序为 original、720p、540p、360p', () => {
-  const tiers: QualityTier[] = ['360p', '540p', 'original', '720p']
+test('档位自高到低：original 在前，同高度带帧率的在前（1080p60、720p60、720p……）', () => {
+  const tiers: QualityTier[] = ['360p', '720p', '540p', 'original', '720p60', '1080p60']
   const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
-  assert.deepEqual(g[0].tiers, ['original', '720p', '540p', '360p'])
+  assert.deepEqual(g[0].tiers, ['original', '1080p60', '720p60', '720p', '540p', '360p'])
+})
+
+test('不在已知列表里的档位也并入分组并按序站位', () => {
+  const tiers: QualityTier[] = ['720p', '480p', '1440p60']
+  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
+  assert.deepEqual(g[0].tiers, ['1440p60', '720p', '480p'])
 })
 
 test('有 quality_tier 为 null 的图时 hasUnknown 为真；跨页后出现的档位也并入', () => {

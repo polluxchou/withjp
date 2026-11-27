@@ -1,20 +1,57 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { QUALITY_TIERS, parseQualityTier, parseQualityAuto, parseShotQuality, qualityLabelKey } from './quality.ts'
+import {
+  KNOWN_QUALITY_TIERS,
+  compareQualityFilter,
+  compareQualityTier,
+  parseQualityTier,
+  parseQualityAuto,
+  parseShotQuality,
+  qualityDisplay,
+  qualityFilterOptions,
+  qualityLabelKey,
+} from './quality.ts'
 
-test('QUALITY_TIERS 只有四档', () => {
-  assert.deepEqual([...QUALITY_TIERS], ['original', '720p', '540p', '360p'])
+test('KNOWN_QUALITY_TIERS 有序，且本身已按 compareQualityTier 排好', () => {
+  assert.deepEqual([...KNOWN_QUALITY_TIERS], ['original', '1080p60', '720p60', '720p', '540p', '360p'])
+  assert.deepEqual([...KNOWN_QUALITY_TIERS].sort(compareQualityTier), [...KNOWN_QUALITY_TIERS])
 })
 
-test('parseQualityTier 规范化大小写与空白，其余为 null', () => {
+test('parseQualityTier 规范化大小写与空白，并原样往返带帧率的档位', () => {
   assert.equal(parseQualityTier('720P '), '720p')
   assert.equal(parseQualityTier(' ORIGINAL'), 'original')
   assert.equal(parseQualityTier('360p'), '360p')
-  assert.equal(parseQualityTier('1080p'), null)
-  assert.equal(parseQualityTier(undefined), null)
-  assert.equal(parseQualityTier(null), null)
-  assert.equal(parseQualityTier(720), null)
-  assert.equal(parseQualityTier(''), null)
+  assert.equal(parseQualityTier('1080p60'), '1080p60')
+  assert.equal(parseQualityTier(' 720P60 '), '720p60')
+  assert.equal(parseQualityTier('1080p'), '1080p')
+  assert.equal(parseQualityTier('2160p120'), '2160p120')
+})
+
+test('parseQualityTier 拒绝不合格式的值', () => {
+  for (const bad of ['4k', 'auto', 'Auto', '720p 60', '720 p60', '0p', '12345p', '99p', '720p6', '720p1000', '720p60p', 'p720', 'original1', '720', '', '  ']) {
+    assert.equal(parseQualityTier(bad), null, JSON.stringify(bad))
+  }
+  for (const bad of [undefined, null, 720, true, {}, ['720p']]) assert.equal(parseQualityTier(bad), null)
+})
+
+test('compareQualityTier：original 最前；高度降序；同高度带帧率的排前、帧率降序', () => {
+  const shuffled = ['360p', '720p', 'original', '540p', '720p60', '1080p', '1080p60', '720p30']
+  assert.deepEqual(shuffled.sort(compareQualityTier), ['original', '1080p60', '1080p', '720p60', '720p30', '720p', '540p', '360p'])
+  assert.equal(compareQualityTier('720p', '720p'), 0)
+  assert.ok(compareQualityTier('720p60', '720p') < 0)
+  assert.ok(compareQualityTier('720p', '720p60') > 0)
+  assert.ok(compareQualityTier('original', '1080p60') < 0)
+  // 不合格式的值垫底，结果仍然确定
+  assert.deepEqual(['b', '720p', 'a', 'original'].sort(compareQualityTier), ['original', '720p', 'a', 'b'])
+})
+
+test('qualityFilterOptions：已知档位 + 未知；URL 里选中的未知档位也保留并按序站位', () => {
+  assert.deepEqual(qualityFilterOptions([]), [...KNOWN_QUALITY_TIERS, 'unknown'])
+  assert.deepEqual(qualityFilterOptions(['480p']), ['original', '1080p60', '720p60', '720p', '540p', '360p', '480p', 'unknown'].sort(compareQualityFilter))
+  assert.ok(qualityFilterOptions(['480p']).includes('480p'))
+  assert.deepEqual(qualityFilterOptions(['480p', '720p', 'unknown', '1440p']).filter((q) => !KNOWN_QUALITY_TIERS.includes(q)), ['1440p', '480p', 'unknown'])
+  assert.equal(qualityFilterOptions(['unknown']).filter((q) => q === 'unknown').length, 1)
+  assert.equal(qualityFilterOptions(['480p']).at(-1), 'unknown')
 })
 
 test('parseQualityAuto 认布尔与 true/false/1/0 字符串', () => {
@@ -33,13 +70,21 @@ test('parseShotQuality：tier 非法时 auto 一并置 null', () => {
   assert.deepEqual(parseShotQuality('bogus', true), { tier: null, auto: null })
   assert.deepEqual(parseShotQuality(null, false), { tier: null, auto: null })
   assert.deepEqual(parseShotQuality('540p', 'true'), { tier: '540p', auto: true })
+  assert.deepEqual(parseShotQuality('1080p60', true), { tier: '1080p60', auto: true })
+  assert.deepEqual(parseShotQuality('4k', true), { tier: null, auto: null })
   assert.deepEqual(parseShotQuality('540p', 'maybe'), { tier: '540p', auto: null })
 })
 
-test('qualityLabelKey 把档位映射成文案键', () => {
+test('qualityLabelKey 只给 original 与未知配文案键，其余返回 null', () => {
   assert.equal(qualityLabelKey('original'), 'qualityOriginal')
-  assert.equal(qualityLabelKey('720p'), 'quality720')
-  assert.equal(qualityLabelKey('540p'), 'quality540')
-  assert.equal(qualityLabelKey('360p'), 'quality360')
   assert.equal(qualityLabelKey(null), 'qualityUnknown')
+  for (const t of ['720p', '540p', '360p', '1080p60', '720p60']) assert.equal(qualityLabelKey(t), null)
+})
+
+test('qualityDisplay：original / 未知走翻译，其余直接显示档位文字', () => {
+  const tr = (k: string) => `<${k}>`
+  assert.equal(qualityDisplay('original', tr), '<qualityOriginal>')
+  assert.equal(qualityDisplay(null, tr), '<qualityUnknown>')
+  assert.equal(qualityDisplay('1080p60', tr), '1080p60')
+  assert.equal(qualityDisplay('720p', tr), '720p')
 })

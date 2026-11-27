@@ -82,7 +82,7 @@ function buildShotSearchQuery(
   if (filters.from !== null) q = q.gte('shot_on', filters.from)
   if (filters.to !== null) q = q.lte('shot_on', filters.to)
 
-  // 清晰度：unknown = quality_tier 为空；与具体档位混选时并成一个 or。档位值取自封闭集合，可裸写。
+  // 清晰度：unknown = quality_tier 为空；与具体档位混选时并成一个 or。档位值已过 parseQualityTier 校验（只含字母数字），可裸写。
   const tiers = filters.qualities.filter((v) => v !== 'unknown')
   const wantsUnknown = filters.qualities.includes('unknown')
   if (wantsUnknown && tiers.length > 0) q = q.or(`quality_tier.is.null,quality_tier.in.(${tiers.join(',')})`)

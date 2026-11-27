@@ -7,10 +7,8 @@ import { ChevronDown } from 'lucide-react'
 import { Field, Input, SearchInput } from '@/components/ui/Field'
 import Button from '@/components/ui/Button'
 import { FOCUS_RING } from '@/lib/ui/recipes'
-import { QUALITY_TIERS, qualityLabelKey, type QualityTier } from '@/lib/competitors/quality'
+import { qualityDisplay, qualityFilterOptions, type QualityFilter } from '@/lib/competitors/quality'
 import type { CompetitorOption } from '@/lib/competitors/shotSearchService'
-
-export type QualityFilter = QualityTier | 'unknown'
 
 /** 截图库的筛选条件。from / to 为空串表示不限（URL 里写成 `from=`，刷新也保持「不限」）。 */
 export interface ShotLibraryFilters {
@@ -20,8 +18,6 @@ export interface ShotLibraryFilters {
   to: string
   qualities: QualityFilter[]
 }
-
-export const QUALITY_FILTERS: QualityFilter[] = [...QUALITY_TIERS, 'unknown']
 
 export const competitorName = (c: Pick<CompetitorOption, 'handle' | 'display_name'>): string =>
   c.display_name?.trim() || c.handle
@@ -203,7 +199,7 @@ export default function ShotFilterBar({
           {t('shotLibQuality')}
         </span>
         <div role="group" aria-labelledby={qualityLabelId} className="flex min-w-0 flex-wrap gap-2">
-          {QUALITY_FILTERS.map((q) => {
+          {qualityFilterOptions(value.qualities).map((q) => {
             const on = value.qualities.includes(q)
             return (
               <button
@@ -217,7 +213,7 @@ export default function ShotFilterBar({
                     : 'border-line-strong bg-surface text-ink-700 hover:bg-line-soft'
                 }`}
               >
-                {t(qualityLabelKey(q === 'unknown' ? null : q))}
+                {qualityDisplay(q === 'unknown' ? null : q, t)}
               </button>
             )
           })}

@@ -8,7 +8,7 @@
 // 同一天里按开播时刻倒序；未归场次（没有开播时刻）的分组垫在当天最后，没有日期的排在全表最后。
 // 绝大多数场次的「所在日期」与开播时刻同序，这样排出来的就是开播时刻倒序；只有跨午夜的场次，
 // 会按它最近一张截图的日期站位。
-import { QUALITY_TIERS, type QualityTier } from './quality.ts'
+import { compareQualityTier, type QualityTier } from './quality.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 
@@ -20,7 +20,7 @@ export interface ShotGroup {
   /** 接口返回的场次信息；页里缺这一条时为 null。 */
   info: ShotSessionInfo | null
   shots: SearchShot[]
-  /** 出现过的档位，顺序固定为 original、720p、540p、360p。 */
+  /** 出现过的档位，按 compareQualityTier 排序（original 在前，其余自高到低，如 1080p60、720p60、720p）；档位集合因直播间而异，不限于固定几档。 */
   tiers: QualityTier[]
   /** 有清晰度未知（quality_tier 为空）的图。 */
   hasUnknown: boolean
@@ -33,7 +33,7 @@ function summarize(shots: SearchShot[]): { tiers: QualityTier[]; hasUnknown: boo
     if (s.quality_tier === null) hasUnknown = true
     else seen.add(s.quality_tier)
   }
-  return { tiers: QUALITY_TIERS.filter((t) => seen.has(t)), hasUnknown }
+  return { tiers: Array.from(seen).sort(compareQualityTier), hasUnknown }
 }
 
 /** 分组所在日期：组内最晚的 shot_on；都没有时退回开播时刻的日期部分；再没有为 null。 */

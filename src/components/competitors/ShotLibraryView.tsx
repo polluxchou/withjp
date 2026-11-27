@@ -9,7 +9,7 @@ import Button from '@/components/ui/Button'
 import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
-import { qualityLabelKey } from '@/lib/competitors/quality'
+import { compareQualityFilter, parseQualityTier, qualityDisplay, type QualityFilter } from '@/lib/competitors/quality'
 import { isUuid } from '@/lib/competitors/shotSearchQuery'
 import { mergePage, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
 import { isValidShotDate, shiftDate, UNDATED_KEY } from '@/lib/competitors/shotGrid'
@@ -18,7 +18,7 @@ import { normalizeRegion } from '@/lib/competitors/regions'
 import { timeZoneForLocale } from '@/lib/time/localeZone'
 import { formatDayTimeInZone, zonedHm } from '@/lib/time/zonedTime'
 import type { CompetitorOption, ShotSearchPage } from '@/lib/competitors/shotSearchService'
-import ShotFilterBar, { QUALITY_FILTERS, competitorName, type QualityFilter, type ShotLibraryFilters } from './ShotFilterBar'
+import ShotFilterBar, { competitorName, type ShotLibraryFilters } from './ShotFilterBar'
 import ShotLightbox from './ShotLightbox'
 import QualityBadge from './QualityBadge'
 
@@ -45,8 +45,8 @@ function readFilters(params: URLSearchParams): ShotLibraryFilters {
   }
   const qualities: QualityFilter[] = []
   for (const raw of params.getAll('quality')) {
-    const v = raw.trim().toLowerCase() as QualityFilter
-    if (QUALITY_FILTERS.includes(v) && !qualities.includes(v)) qualities.push(v)
+    const v: QualityFilter | null = raw.trim().toLowerCase() === 'unknown' ? 'unknown' : parseQualityTier(raw)
+    if (v !== null && !qualities.includes(v)) qualities.push(v)
   }
   return {
     competitorIds,
@@ -69,7 +69,7 @@ function toQuery(f: ShotLibraryFilters): URLSearchParams {
   const [from, to] = f.from && f.to && f.from > f.to ? [f.to, f.from] : [f.from, f.to]
   sp.set('from', from)
   sp.set('to', to)
-  for (const q of QUALITY_FILTERS) if (f.qualities.includes(q)) sp.append('quality', q)
+  for (const q of [...f.qualities].sort(compareQualityFilter)) sp.append('quality', q)
   return sp
 }
 
@@ -207,7 +207,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
       }
     }
     if (info?.likes != null) parts.push(t('shotLibLikes', { count: nf.format(info.likes) }))
-    const tiers = g.tiers.map((x) => t(qualityLabelKey(x)))
+    const tiers = g.tiers.map((x) => qualityDisplay(x, t))
     if (g.hasUnknown) tiers.push(t('qualityUnknown'))
     if (tiers.length > 0) parts.push(t('shotLibQualityOf', { tier: tiers.join(' · ') }))
     parts.push(t('shotLibShotCount', { count: g.shots.length }))

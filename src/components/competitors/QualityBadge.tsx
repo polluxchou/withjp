@@ -2,7 +2,7 @@
 'use client'
 
 import { useTranslations } from 'next-intl'
-import { qualityLabelKey, type QualityTier } from '@/lib/competitors/quality'
+import { qualityDisplay, type QualityTier } from '@/lib/competitors/quality'
 
 /**
  * 截图的直播清晰度标签，叠在深色底（缩略图角上、灯箱渐变层）上用。
@@ -10,7 +10,7 @@ import { qualityLabelKey, type QualityTier } from '@/lib/competitors/quality'
  */
 export default function QualityBadge({ tier }: { tier: QualityTier | null }) {
   const t = useTranslations('competitors')
-  const label = t(qualityLabelKey(tier))
+  const label = qualityDisplay(tier, t)
   return (
     <span
       title={t('shotLibQualityOf', { tier: label })}
