@@ -1,0 +1,654 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  createShotSearchHandler,
+  createShotSearchService,
+  type ShotSearchDb,
+  type ShotSearchHandlerDeps,
+  type ShotSearchPage,
+} from '../../../../../lib/competitors/shotSearchService.ts'
+import { SHOT_SEARCH_PAGE_SIZE, decodeCursor, encodeCursor } from '../../../../../lib/competitors/shotSearchQuery.ts'
+import { COMPETITORS_SCOPE, scopeAllows } from '../../../../../lib/auth/access-scope.ts'
+
+// ============================================================
+// 覆盖范围：GET /api/competitors/shots/search 的服务与处理函数。
+//   1. 未登录 401（不查库）；受限帐号（access_scope=competitors）200；别的受限范围 403
+//   2. 参数非法 / 游标非法 → 400，不查库
+//   3. 日期范围：设了 from 或 to 就不返回 shot_on 为空的行，都没设则包含
+//   4. 清晰度过滤：unknown = quality_tier 为空；单独、与具体档位混选
+//   5. 主播展开：主账号连同子账号；children=0 只查自己；不限主播不加 competitor_id 过滤
+//   6. 游标翻页：130 行（同一天多张、同一 captured_at 并列、captured_at 为空、shot_on 为空、
+//      微秒时间戳）连续翻页，拼起来恰好等于全集、无重复；下一页游标 = 最后一行库里读回的原样值
+//   7. 任何一条查询失败 → db_error（500），不返回半页
+//   8. 场次：只拿导入场次（history）算；没有导入场次的截图按自己的开播时刻归类
+//   9. listCompetitorOptions
+//
+// 没有真库：下面的 FakeDb 是 PostgREST 查询构造器的内存替身，按真实语义执行
+// order（含 nullsFirst）、gte/lte/in/is、range/limit，以及 .or() 串（直接解释 cursorFilter 产出的串，
+// 多次 .or() 之间是 AND，与 postgrest-js 重复 append `or` 参数一致）。
+// 它只能证明「我们发出的查询在 PostgREST 语义下是对的」；引号时间戳语法本身（captured_at.eq."…"）
+// 是否被真 PostgREST 接受，需要在真库上核对一次。
+// ============================================================
+
+// ---------- FakeDb ----------
+
+type Row = Record<string, unknown>
+type Tables = Record<string, Row[]>
+
+/** 时间戳 → 微秒整数，保留 6 位小数精度（库里读回的就是微秒）。 */
+function micros(v: string): bigint {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(v)
+  if (!m) throw new Error(`fake: bad timestamp ${v}`)
+  const base = BigInt(Date.parse(`${m[1]}${m[3]}`)) * BigInt(1000)
+  return base + BigInt((m[2] ?? '').padEnd(6, '0'))
+}
+
+function compare(col: string, a: unknown, b: unknown): number {
+  if (col === 'captured_at' || col === 'started_at' || col === 'ended_at') {
+    const x = micros(String(a))
+    const y = micros(String(b))
+    return x < y ? -1 : x > y ? 1 : 0
+  }
+  const x = String(a)
+  const y = String(b)
+  return x < y ? -1 : x > y ? 1 : 0
+}
+
+function splitTop(s: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let inQ = false
+  let cur = ''
+  for (const ch of s) {
+    if (ch === '"') inQ = !inQ
+    if (!inQ && ch === '(') depth++
+    if (!inQ && ch === ')') depth--
+    if (!inQ && depth === 0 && ch === ',') {
+      out.push(cur)
+      cur = ''
+    } else cur += ch
+  }
+  out.push(cur)
+  return out
+}
+
+function evalExpr(expr: string, row: Row): boolean {
+  const m = /^(and|or)\((.*)\)$/.exec(expr)
+  if (m) {
+    const parts = splitTop(m[2]).map((p) => evalExpr(p, row))
+    return m[1] === 'and' ? parts.every(Boolean) : parts.some(Boolean)
+  }
+  const [col, op, ...rest] = expr.split('.')
+  let val = rest.join('.')
+  const v = row[col]
+  if (op === 'is') {
+    assert.equal(val, 'null', `fake: unsupported is.${val}`)
+    return v === null || v === undefined
+  }
+  if (op === 'in') {
+    assert.match(val, /^\(.*\)$/, `fake: bad in list ${val}`)
+    if (v === null || v === undefined) return false
+    return splitTop(val.slice(1, -1)).includes(String(v))
+  }
+  if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1)
+  if (v === null || v === undefined) return false // SQL：与 NULL 比较不为真
+  const c = compare(col, v, val)
+  if (op === 'eq') return c === 0
+  if (op === 'lt') return c < 0
+  if (op === 'gt') return c > 0
+  throw new Error(`fake: unsupported op ${op} in ${expr}`)
+}
+
+interface OrderSpec {
+  col: string
+  ascending: boolean
+  nullsFirst: boolean
+}
+
+interface QueryLog {
+  table: string
+  select: string
+  ors: string[]
+  limit: number | null
+  range: [number, number] | null
+  orders: OrderSpec[]
+  filters: string[]
+}
+
+class FakeQuery implements PromiseLike<{ data: Row[] | null; error: { message: string } | null }> {
+  private preds: ((r: Row) => boolean)[] = []
+  private orders: OrderSpec[] = []
+  private limitN: number | null = null
+  private rangeArgs: [number, number] | null = null
+  log: QueryLog
+  private rows: Row[]
+  private failure: string | null
+
+  constructor(rows: Row[], failure: string | null, table: string) {
+    this.rows = rows
+    this.failure = failure
+    this.log = { table, select: '', ors: [], limit: null, range: null, orders: this.orders, filters: [] }
+  }
+
+  select(cols: string) {
+    this.log.select = cols
+    return this
+  }
+  in(col: string, values: unknown[]) {
+    this.log.filters.push(`${col} in ${values.length}`)
+    this.preds.push((r) => r[col] !== null && r[col] !== undefined && values.includes(r[col]))
+    return this
+  }
+  eq(col: string, value: unknown) {
+    this.log.filters.push(`${col} = ${String(value)}`)
+    this.preds.push((r) => r[col] === value)
+    return this
+  }
+  gte(col: string, value: string) {
+    this.log.filters.push(`${col} >= ${value}`)
+    this.preds.push((r) => r[col] !== null && r[col] !== undefined && compare(col, r[col], value) >= 0)
+    return this
+  }
+  lte(col: string, value: string) {
+    this.log.filters.push(`${col} <= ${value}`)
+    this.preds.push((r) => r[col] !== null && r[col] !== undefined && compare(col, r[col], value) <= 0)
+    return this
+  }
+  is(col: string, value: null) {
+    assert.equal(value, null)
+    this.log.filters.push(`${col} is null`)
+    this.preds.push((r) => r[col] === null || r[col] === undefined)
+    return this
+  }
+  or(expr: string) {
+    this.log.ors.push(expr)
+    this.preds.push((r) => evalExpr(`or(${expr})`, r))
+    return this
+  }
+  order(col: string, opts: { ascending?: boolean; nullsFirst?: boolean } = {}) {
+    const ascending = opts.ascending ?? true
+    // PostgreSQL 默认：升序空值排后，降序空值排前；postgrest-js 不传 nullsFirst 就不带 nulls 参数。
+    this.orders.push({ col, ascending, nullsFirst: opts.nullsFirst ?? !ascending })
+    return this
+  }
+  limit(n: number) {
+    this.limitN = n
+    this.log.limit = n
+    return this
+  }
+  range(from: number, to: number) {
+    this.rangeArgs = [from, to]
+    this.log.range = [from, to]
+    return this
+  }
+
+  private run(): { data: Row[] | null; error: { message: string } | null } {
+    if (this.failure) return { data: null, error: { message: this.failure } }
+    let out = this.rows.filter((r) => this.preds.every((p) => p(r)))
+    out = [...out].sort((a, b) => {
+      for (const o of this.orders) {
+        const x = a[o.col] ?? null
+        const y = b[o.col] ?? null
+        if (x === null && y === null) continue
+        if (x === null) return o.nullsFirst ? -1 : 1
+        if (y === null) return o.nullsFirst ? 1 : -1
+        const c = compare(o.col, x, y)
+        if (c !== 0) return o.ascending ? c : -c
+      }
+      return 0
+    })
+    if (this.rangeArgs) out = out.slice(this.rangeArgs[0], this.rangeArgs[1] + 1)
+    if (this.limitN !== null) out = out.slice(0, this.limitN)
+    return { data: out, error: null }
+  }
+
+  then<A, B>(
+    onfulfilled?: ((v: { data: Row[] | null; error: { message: string } | null }) => A | PromiseLike<A>) | null,
+    onrejected?: ((e: unknown) => B | PromiseLike<B>) | null,
+  ): PromiseLike<A | B> {
+    return Promise.resolve(this.run()).then(onfulfilled, onrejected)
+  }
+}
+
+function makeDb(tables: Tables, failing: Record<string, string> = {}) {
+  const queries: QueryLog[] = []
+  const db = {
+    from(table: string) {
+      const q = new FakeQuery(tables[table] ?? [], failing[table] ?? null, table)
+      queries.push(q.log)
+      return q
+    },
+  }
+  return { db: db as unknown as ShotSearchDb, queries }
+}
+
+// ---------- 数据 ----------
+
+const uid = (prefix: string, n: number) => `${prefix}-0000-4000-8000-${String(n).padStart(12, '0')}`
+const PARENT = uid('aaaaaaaa', 1)
+const CHILD = uid('aaaaaaaa', 2)
+const LONE = uid('aaaaaaaa', 3)
+
+const COMPETITORS = [
+  { id: PARENT, handle: 'parent.main', display_name: 'Parent', parent_id: null, region: 'JP' },
+  { id: CHILD, handle: 'parent.sub', display_name: null, parent_id: PARENT, region: 'JP' },
+  { id: LONE, handle: 'lone.one', display_name: 'Lone', parent_id: null, region: null },
+]
+
+function shot(n: number, over: Row = {}): Row {
+  return {
+    id: uid('bbbbbbbb', n),
+    competitor_id: PARENT,
+    image_url: `https://x/${n}.webp`,
+    shot_on: '2026-11-02',
+    tag: null,
+    caption: '',
+    sort_order: 0,
+    created_at: '2026-11-02T00:00:00+00:00',
+    viewer_count: null,
+    stream_started_at: null,
+    captured_at: null,
+    quality_tier: null,
+    quality_auto: null,
+    created_by: null,
+    uploader: null,
+    ...over,
+  }
+}
+
+/** 130 行：覆盖同一天多张、captured_at 并列、captured_at 为空、shot_on 为空、微秒、多账号、多档位。 */
+function bigDataset(): Row[] {
+  const rows: Row[] = []
+  const tiers = ['original', '720p', '540p', '360p', null]
+  let n = 1
+  // 11-01..11-05，每天 20 张，其中：4 张同一 captured_at（并列），3 张 captured_at 为空，其余带微秒的不同时刻
+  for (let d = 1; d <= 5; d++) {
+    const day = `2026-11-0${d}`
+    for (let k = 0; k < 20; k++) {
+      let captured: string | null
+      if (k < 4) captured = `${day}T10:00:00+00:00`
+      else if (k < 7) captured = null
+      else captured = `${day}T11:${String(k).padStart(2, '0')}:00.${String(100000 + k * 7).padStart(6, '0')}+00:00`
+      rows.push(shot(n, { shot_on: day, captured_at: captured, competitor_id: k % 2 ? CHILD : PARENT, quality_tier: tiers[k % 5] }))
+      n++
+    }
+  }
+  // 无 shot_on：30 张，一半 captured_at 为空、一半并列
+  for (let k = 0; k < 30; k++) {
+    rows.push(shot(n, { shot_on: null, captured_at: k % 2 ? null : '2026-10-29T08:00:00+00:00', competitor_id: LONE, quality_tier: tiers[k % 5] }))
+    n++
+  }
+  assert.equal(rows.length, 130)
+  return rows
+}
+
+/** 与数据库一致的全序：shot_on 降序、captured_at 降序（均空值排后）、id 降序。 */
+function expectedOrder(rows: Row[]): string[] {
+  const desc = (col: string, a: Row, b: Row) => {
+    const x = a[col] as string | null
+    const y = b[col] as string | null
+    if (x === y) return 0
+    if (x === null) return 1
+    if (y === null) return -1
+    return -compare(col, x, y)
+  }
+  return [...rows]
+    .sort((a, b) => desc('shot_on', a, b) || desc('captured_at', a, b) || compare('id', b.id, a.id))
+    .map((r) => r.id as string)
+}
+
+// ---------- handler 装配 ----------
+
+type Auth = ShotSearchHandlerDeps['authGuard']
+const authAs = (scope: string | null | 'anon'): Auth => async () => {
+  if (scope === 'anon') return { ok: false, status: 401, body: { error: 'Unauthorized' } }
+  // 与 authGuard({ allowScope: COMPETITORS_SCOPE }) 同一判定函数
+  return scopeAllows(scope, COMPETITORS_SCOPE) ? { ok: true } : { ok: false, status: 403, body: { data: null, error: 'Forbidden' } }
+}
+
+function setup(tables: Tables, opts: { scope?: string | null | 'anon'; failing?: Record<string, string> } = {}) {
+  const { db, queries } = makeDb(tables, opts.failing)
+  const service = createShotSearchService(db)
+  let searches = 0
+  const handler = createShotSearchHandler({
+    authGuard: authAs(opts.scope === undefined ? null : opts.scope),
+    search: async (f, c) => {
+      searches += 1
+      return service.searchShots(f, c)
+    },
+  })
+  const get = (qs = '') => handler(new Request(`http://localhost/api/competitors/shots/search${qs ? `?${qs}` : ''}`))
+  return { get, service, queries, searchCount: () => searches }
+}
+
+const pageOf = (body: unknown) => (body as { data: ShotSearchPage }).data
+const idsOf = (p: ShotSearchPage) => p.shots.map((s) => s.id)
+
+// ---------- 1. 鉴权 ----------
+
+test('未登录 → 401，不查库', async () => {
+  const t = setup({ competitor_shots: bigDataset() }, { scope: 'anon' })
+  const r = await t.get()
+  assert.equal(r.status, 401)
+  assert.equal(t.searchCount(), 0)
+  assert.equal(t.queries.length, 0)
+})
+
+test('受限帐号（access_scope=competitors）→ 200', async () => {
+  const t = setup({ competitor_shots: [shot(1)], competitors: COMPETITORS }, { scope: COMPETITORS_SCOPE })
+  const r = await t.get()
+  assert.equal(r.status, 200)
+  assert.equal(pageOf(r.body).shots.length, 1)
+  assert.equal((r.body as { error: unknown }).error, null)
+})
+
+test('别的受限范围 → 403，不查库', async () => {
+  const t = setup({ competitor_shots: [shot(1)] }, { scope: 'finance-only' })
+  const r = await t.get()
+  assert.equal(r.status, 403)
+  assert.equal(t.queries.length, 0)
+})
+
+// ---------- 2. 参数 ----------
+
+test('非法游标 → 400，不查库', async () => {
+  const t = setup({ competitor_shots: [shot(1)] })
+  const r = await t.get('cursor=%%%garbage')
+  assert.equal(r.status, 400)
+  assert.equal((r.body as { data: unknown }).data, null)
+  assert.equal(t.queries.length, 0)
+})
+
+for (const qs of ['competitor=not-a-uuid', 'from=2026-02-30', 'from=2026-11-10&to=2026-11-01', 'quality=1080p', 'children=maybe']) {
+  test(`非法参数 ${qs} → 400，不查库`, async () => {
+    const t = setup({ competitor_shots: [shot(1)] })
+    const r = await t.get(qs)
+    assert.equal(r.status, 400)
+    assert.equal(t.queries.length, 0)
+  })
+}
+
+// ---------- 3. 日期范围 ----------
+
+const DATE_ROWS = (): Row[] => [
+  shot(1, { shot_on: '2026-11-03', captured_at: '2026-11-03T01:00:00+00:00' }),
+  shot(2, { shot_on: '2026-11-02', captured_at: '2026-11-02T01:00:00+00:00' }),
+  shot(3, { shot_on: '2026-11-01', captured_at: '2026-11-01T01:00:00+00:00' }),
+  shot(4, { shot_on: null, captured_at: '2026-10-30T01:00:00+00:00' }),
+  shot(5, { shot_on: null, captured_at: null }),
+]
+
+test('没设日期范围：包含 shot_on 为空的行（排在最后）', async () => {
+  const t = setup({ competitor_shots: DATE_ROWS() })
+  const p = pageOf((await t.get()).body)
+  assert.deepEqual(idsOf(p), [1, 2, 3, 4, 5].map((n) => uid('bbbbbbbb', n)))
+})
+
+test('from 与 to 都设：闭区间，不返回 shot_on 为空的行', async () => {
+  const t = setup({ competitor_shots: DATE_ROWS() })
+  const p = pageOf((await t.get('from=2026-11-01&to=2026-11-02')).body)
+  assert.deepEqual(idsOf(p), [2, 3].map((n) => uid('bbbbbbbb', n)))
+})
+
+test('只设 from 或只设 to 也不返回 shot_on 为空的行', async () => {
+  const t = setup({ competitor_shots: DATE_ROWS() })
+  const onlyFrom = pageOf((await t.get('from=2026-11-02')).body)
+  assert.deepEqual(idsOf(onlyFrom), [1, 2].map((n) => uid('bbbbbbbb', n)))
+  const onlyTo = pageOf((await t.get('to=2026-11-02')).body)
+  assert.deepEqual(idsOf(onlyTo), [2, 3].map((n) => uid('bbbbbbbb', n)))
+})
+
+// ---------- 4. 清晰度 ----------
+
+const QUALITY_ROWS = (): Row[] => [
+  shot(1, { shot_on: '2026-11-05', quality_tier: 'original', quality_auto: false }),
+  shot(2, { shot_on: '2026-11-04', quality_tier: '720p', quality_auto: true }),
+  shot(3, { shot_on: '2026-11-03', quality_tier: null }),
+  shot(4, { shot_on: '2026-11-02', quality_tier: '540p', quality_auto: false }),
+  shot(5, { shot_on: '2026-11-01', quality_tier: null }),
+]
+const q = (n: number[]) => n.map((x) => uid('bbbbbbbb', x))
+
+test('quality=unknown 只返回档位为空的行', async () => {
+  const t = setup({ competitor_shots: QUALITY_ROWS() })
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=unknown')).body)), q([3, 5]))
+})
+
+test('quality 选具体档位：只返回这些档位，不含档位为空的行', async () => {
+  const t = setup({ competitor_shots: QUALITY_ROWS() })
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=720p&quality=original')).body)), q([1, 2]))
+})
+
+test('quality 混选 unknown 与具体档位：并集', async () => {
+  const t = setup({ competitor_shots: QUALITY_ROWS() })
+  assert.deepEqual(idsOf(pageOf((await t.get('quality=unknown&quality=540p')).body)), q([3, 4, 5]))
+})
+
+test('清晰度过滤与游标同时存在时是 AND（两次 .or() 都生效）', async () => {
+  const rows = [
+    shot(1, { shot_on: '2026-11-05', quality_tier: null }),
+    shot(2, { shot_on: '2026-11-04', quality_tier: '720p' }),
+    shot(3, { shot_on: '2026-11-03', quality_tier: null }),
+    shot(4, { shot_on: '2026-11-02', quality_tier: '720p' }),
+  ]
+  const t = setup({ competitor_shots: rows })
+  const cursor = encodeCursor({ shotOn: '2026-11-04', capturedAt: null, id: uid('bbbbbbbb', 2) })
+  const p = pageOf((await t.get(`quality=unknown&cursor=${cursor}`)).body)
+  assert.deepEqual(idsOf(p), q([3]))
+})
+
+// ---------- 5. 主播展开 ----------
+
+const COMP_ROWS = (): Row[] => [
+  shot(1, { shot_on: '2026-11-04', competitor_id: PARENT }),
+  shot(2, { shot_on: '2026-11-03', competitor_id: CHILD }),
+  shot(3, { shot_on: '2026-11-02', competitor_id: LONE }),
+]
+
+test('选主账号默认连同子账号', async () => {
+  const t = setup({ competitor_shots: COMP_ROWS(), competitors: COMPETITORS })
+  assert.deepEqual(idsOf(pageOf((await t.get(`competitor=${PARENT}`)).body)), q([1, 2]))
+})
+
+test('children=0 只查所选账号自己', async () => {
+  const t = setup({ competitor_shots: COMP_ROWS(), competitors: COMPETITORS })
+  assert.deepEqual(idsOf(pageOf((await t.get(`competitor=${PARENT}&children=0`)).body)), q([1]))
+})
+
+test('不限主播：不查竞品表，也不加 competitor_id 过滤', async () => {
+  const t = setup({ competitor_shots: COMP_ROWS(), competitors: COMPETITORS })
+  const p = pageOf((await t.get()).body)
+  assert.equal(p.shots.length, 3)
+  assert.ok(!t.queries.some((x) => x.table === 'competitors'))
+  assert.ok(!t.queries.some((x) => x.table === 'competitor_shots' && x.filters.some((f) => f.startsWith('competitor_id'))))
+})
+
+// ---------- 6. 翻页 ----------
+
+test('排序与取数：按全序、多取 1 行、游标过滤走 cursorFilter', async () => {
+  const t = setup({ competitor_shots: bigDataset() })
+  const r1 = pageOf((await t.get()).body)
+  const first = t.queries.find((x) => x.table === 'competitor_shots')!
+  assert.equal(first.limit, SHOT_SEARCH_PAGE_SIZE + 1)
+  // id 是主键，不会为空，nullsFirst 无意义，只核对列与方向
+  assert.deepEqual(
+    first.orders.map((o) => (o.col === 'id' ? { col: o.col, ascending: o.ascending } : o)),
+    [
+      { col: 'shot_on', ascending: false, nullsFirst: false },
+      { col: 'captured_at', ascending: false, nullsFirst: false },
+      { col: 'id', ascending: false },
+    ],
+  )
+  assert.deepEqual(first.ors, [], '第一页没有游标，不应有 or 过滤')
+  assert.ok(r1.nextCursor)
+  await t.get(`cursor=${r1.nextCursor}`)
+  const second = t.queries.filter((x) => x.table === 'competitor_shots')[1]
+  assert.equal(second.ors.length, 1)
+  assert.match(second.ors[0], /^shot_on\.lt\.\d{4}-\d{2}-\d{2},/)
+})
+
+test('连续翻页 130 行：拼起来恰好等于全集，无重复，顺序正确', async () => {
+  const data = bigDataset()
+  const t = setup({ competitor_shots: data })
+  const got: string[] = []
+  const sizes: number[] = []
+  let cursor: string | null = null
+  for (let guard = 0; guard < 10; guard++) {
+    const r = await t.get(cursor ? `cursor=${cursor}` : '')
+    assert.equal(r.status, 200)
+    const p = pageOf(r.body)
+    sizes.push(p.shots.length)
+    got.push(...idsOf(p))
+    cursor = p.nextCursor
+    if (!cursor) break
+  }
+  assert.deepEqual(sizes, [60, 60, 10])
+  assert.equal(new Set(got).size, 130, '有重复')
+  assert.deepEqual(got, expectedOrder(data))
+})
+
+test('刚好一页（60 行）：nextCursor 为 null；61 行才有下一页', async () => {
+  const exactly = Array.from({ length: SHOT_SEARCH_PAGE_SIZE }, (_, i) => shot(i + 1, { shot_on: '2026-11-02' }))
+  const a = setup({ competitor_shots: exactly })
+  const pa = pageOf((await a.get()).body)
+  assert.equal(pa.shots.length, 60)
+  assert.equal(pa.nextCursor, null)
+
+  const b = setup({ competitor_shots: [...exactly, shot(99, { shot_on: '2026-11-01' })] })
+  const pb = pageOf((await b.get()).body)
+  assert.equal(pb.shots.length, 60)
+  assert.ok(pb.nextCursor)
+})
+
+test('下一页游标 = 最后一张返回行库里读回的原样值（微秒不丢）', async () => {
+  const rows: Row[] = Array.from({ length: SHOT_SEARCH_PAGE_SIZE + 1 }, (_, i) =>
+    shot(i + 1, { shot_on: '2026-11-02', captured_at: `2026-11-02T10:00:00.${String(999000 - i).padStart(6, '0')}+00:00` }),
+  )
+  const t = setup({ competitor_shots: rows })
+  const p = pageOf((await t.get()).body)
+  const last = p.shots[p.shots.length - 1]
+  assert.equal(p.shots.length, 60)
+  assert.deepEqual(decodeCursor(p.nextCursor!), { shotOn: '2026-11-02', capturedAt: last.captured_at, id: last.id })
+  assert.match(last.captured_at!, /\.\d{6}\+00:00$/)
+})
+
+test('游标指向 shot_on 为空段：继续翻完空值段', async () => {
+  const rows = [
+    shot(1, { shot_on: null, captured_at: '2026-10-01T00:00:00+00:00' }),
+    shot(2, { shot_on: null, captured_at: null }),
+    shot(3, { shot_on: null, captured_at: null }),
+  ]
+  const t = setup({ competitor_shots: rows })
+  const cursor = encodeCursor({ shotOn: null, capturedAt: null, id: uid('bbbbbbbb', 3) })
+  assert.deepEqual(idsOf(pageOf((await t.get(`cursor=${cursor}`)).body)), q([2]))
+})
+
+// ---------- 7. 失败不返回半页 ----------
+
+test('截图查询失败 → 500 db_error', async () => {
+  const t = setup({ competitor_shots: [shot(1)] }, { failing: { competitor_shots: 'boom' } })
+  const r = await t.get()
+  assert.equal(r.status, 500)
+  assert.equal((r.body as { data: unknown }).data, null)
+})
+
+test('竞品表查询失败（要展开主账号时）→ 500，不查截图', async () => {
+  const t = setup({ competitor_shots: [shot(1)], competitors: COMPETITORS }, { failing: { competitors: 'boom' } })
+  const r = await t.get(`competitor=${PARENT}`)
+  assert.equal(r.status, 500)
+  assert.ok(!t.queries.some((x) => x.table === 'competitor_shots'))
+})
+
+test('开播记录查询失败 → 500，不返回没带场次的半页', async () => {
+  const t = setup({ competitor_shots: [shot(1)], competitor_live_sessions: [] }, { failing: { competitor_live_sessions: 'boom' } })
+  const r = await t.get()
+  assert.equal(r.status, 500)
+  assert.equal((r.body as { data: unknown }).data, null)
+})
+
+test('服务抛出意外异常 → 500，不外泄', async () => {
+  const handler = createShotSearchHandler({
+    authGuard: authAs(null),
+    search: async () => {
+      throw new Error('kaboom')
+    },
+  })
+  const r = await handler(new Request('http://localhost/x'))
+  assert.equal(r.status, 500)
+  assert.deepEqual(r.body, { data: null, error: 'internal_error' })
+})
+
+// ---------- 8. 场次 ----------
+
+test('场次：命中导入场次的截图并入该场，带标题与点赞；没命中的按自己的开播时刻', async () => {
+  const sessions = [
+    {
+      id: 's1',
+      competitor_id: PARENT,
+      started_at: '2026-11-02T10:00:00+00:00',
+      ended_at: '2026-11-02T12:00:00+00:00',
+      title: '夜场',
+      likes: 1234,
+    },
+    // 别的账号的导入场次不会串到 PARENT 的截图上
+    {
+      id: 's2',
+      competitor_id: CHILD,
+      started_at: '2026-11-02T10:00:00+00:00',
+      ended_at: '2026-11-02T12:00:00+00:00',
+      title: '别人的',
+      likes: 1,
+    },
+  ]
+  const rows = [
+    shot(1, { stream_started_at: '2026-11-02T10:00:20+00:00', captured_at: '2026-11-02T10:30:00+00:00' }),
+    shot(2, { stream_started_at: '2026-11-02T10:00:20+00:00', captured_at: '2026-11-02T10:10:00+00:00' }),
+    shot(3, { shot_on: '2026-11-01', stream_started_at: '2026-11-01T03:00:00+00:00', captured_at: '2026-11-01T03:10:00+00:00' }),
+    shot(4, { shot_on: '2026-11-01', stream_started_at: null, captured_at: null }),
+  ]
+  const t = setup({ competitor_shots: rows, competitor_live_sessions: sessions })
+  const p = pageOf((await t.get()).body)
+  const byId = Object.fromEntries(p.shots.map((s) => [s.id, s]))
+  const hitKey = `${PARENT}|2026-11-02T10:00:00.000Z`
+  assert.equal(byId[uid('bbbbbbbb', 1)].session_key, hitKey)
+  assert.equal(byId[uid('bbbbbbbb', 2)].session_key, hitKey)
+  assert.equal(p.sessions[hitKey].title, '夜场')
+  assert.equal(p.sessions[hitKey].likes, 1234)
+  assert.equal(p.sessions[hitKey].approxEnd, false)
+  // 没有导入场次：按自己的开播时刻成场（推断下播）
+  const own = byId[uid('bbbbbbbb', 3)].session_key
+  assert.equal(own, `${PARENT}|2026-11-01T03:00:00.000Z`)
+  assert.equal(p.sessions[own].approxEnd, true)
+  // 没有开播时刻：未归场次，按日期
+  assert.equal(byId[uid('bbbbbbbb', 4)].session_key, `${PARENT}|undated|2026-11-01`)
+  // 只取了本页涉及的竞品的场次
+  const live = t.queries.filter((x) => x.table === 'competitor_live_sessions')
+  assert.equal(live.length, 1)
+  assert.deepEqual(live[0].filters, ['competitor_id in 1'])
+})
+
+test('空结果：不查开播记录，sessions 为空，nextCursor 为 null', async () => {
+  const t = setup({ competitor_shots: [] })
+  const p = pageOf((await t.get()).body)
+  assert.deepEqual(p, { shots: [], sessions: {}, nextCursor: null })
+  assert.ok(!t.queries.some((x) => x.table === 'competitor_live_sessions'))
+})
+
+// ---------- 9. 主播选项 ----------
+
+test('listCompetitorOptions：全部账号，只含选项用到的列', async () => {
+  const t = setup({ competitors: COMPETITORS })
+  const r = await t.service.listCompetitorOptions()
+  assert.equal(r.error, null)
+  assert.equal(r.data!.length, 3)
+  assert.deepEqual(r.data!.find((c) => c.id === CHILD), COMPETITORS[1])
+  const sel = t.queries.find((x) => x.table === 'competitors')!.select.split(',').map((s) => s.trim()).sort()
+  assert.deepEqual(sel, ['display_name', 'handle', 'id', 'parent_id', 'region'])
+})
+
+test('listCompetitorOptions：查询失败 → db_error', async () => {
+  const t = setup({ competitors: COMPETITORS }, { failing: { competitors: 'boom' } })
+  const r = await t.service.listCompetitorOptions()
+  assert.equal(r.data, null)
+  assert.equal(r.error!.code, 'db_error')
+})

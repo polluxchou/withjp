@@ -34,6 +34,7 @@ const ALLOWED = new Set([
   'competitors/[id]/shots/route.ts',
   'competitors/upload/route.ts',
   'competitors/shots/route.ts',
+  'competitors/shots/search/route.ts',
   'competitors/shots/[shotId]/route.ts',
   'competitors/shots/[shotId]/readings/route.ts',
   'competitors/descriptions/[descriptionId]/route.ts',

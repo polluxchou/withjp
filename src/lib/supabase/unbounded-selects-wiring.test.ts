@@ -50,6 +50,7 @@ const PAGED: Record<string, Record<string, number>> = {
     competitor_live_sessions: 3, competitor_companies: 2, competitor_company_accounts: 2,
     competitor_live_summaries: 1,
   },
+  'lib/competitors/shotSearchService.ts': { competitors: 2, competitor_live_sessions: 1 },
   'lib/expenses/service.ts': { expenses: 2 },
   'lib/intent/executor.ts': { expenses: 1 },
   'lib/items/service.ts': { items: 1 },
