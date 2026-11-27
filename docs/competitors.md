@@ -237,18 +237,18 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 
 截图那一刻，扩展随读数一起从直播间页面读出播放器当前的画质档位，一并上传。硬规则：**只认播放器菜单里的档位，绝不用视频高度（`videoHeight`）、截图像素尺寸去推断**；读不到就是 `null`（后台存空，界面显示「未知」）。真实页面核对记录见 `docs/superpowers/specs/2026-11-26-quality-recon.md`（菜单关闭时页面里读不到任何当前档位，所以必须展开菜单读）。
 
-- **实现**：`liveProbe.ts` 的 `QUALITY_FACTORY_SRC`（字符串内零 import，与 `PROBE_FACTORY_SRC` / `CLIP_FACTORY_SRC` 并列），由 `pageReader.ts` 拼进注入函数、生成到 `extensions/live-shot/generated/page-reader.js`；读取放在整个读数的最后、独立 `try`，读取函数是 async，`chrome.scripting.executeScript` 会等它跑完。
+- **实现**：`liveProbe.ts` 的 `QUALITY_FACTORY_SRC`（字符串内零 import，与 `PROBE_FACTORY_SRC` / `CLIP_FACTORY_SRC` 并列），由 `pageReader.ts` 拼进注入函数、生成到 `extensions/live-shot/generated/page-reader.js`；画质读取放在整个读数的**最前**、独立 `try`（画面矩形、人数样本、缩放、视口宽度、`capturedAt` 都在它读完、面板关掉之后才量），读取函数是 async，`chrome.scripting.executeScript` 会等它跑完。
 - **展开方式——合成悬停，不点击**：TikTok 播放器的设置面板是**悬停齿轮即展开**。往 `[data-e2e="control-setting"]`（及其 `[data-e2e="player-settings"]` 祖先）分发 `pointerover/pointerenter/mouseover/mouseenter/mousemove`，等面板里出现 Quality 行。全程**只发悬停 / 离开事件**：不点齿轮、不点任何菜单项、不调用 `focus`、不碰 `video`，所以不会改画质、不抢焦点、不暂停播放。
 - **看不见**：读取前往页面注入一段样式，让弹层（`[role="dialog"][class*="tux-popover"]`）`opacity:0`、`pointer-events:none`、去掉过渡与动画，面板虽然弹出但观看的人看不到任何闪动；读完后撤掉。
 - **读哪一行**：面板第一层的 Quality 行（`[role="menuitem"]`，右侧 `.text-UIText3` 里是当前值），按行标签文字（Quality / 画质 / 畫質 / 清晰度）或值本身的格式认行（这些节点没有 `data-e2e` / `aria-*`，类名是不稳定的 Tailwind 原子类，只能靠文字与结构）。
   - 值是 `original` 或 `NNNp[FF]`（如 `720p`、`1080p60`）→ `{ tier, auto: false }`，结束。
   - 值是 `Auto`（含「自动」「オート」）→ 第一层只显示 `Auto`，不带实际档位。再往行内的 `[aria-haspopup]` 元素（不是整行）分发悬停，等子菜单出现，取 `aria-checked="true"` 那一项的文字，解析 `Auto(<档位>)` → `{ tier: <档位>, auto: true }`；括号里没有合格档位 → `null`，不猜。
-- **收尾**：无论成败，`finally` 里分发离开事件，等设置面板与子菜单**自己关闭**（不需要 Esc、不点击），确认弹层都消失后才撤掉透明样式——否则随后的 `captureVisibleTab` 可能把仍在淡出的面板截进图里。没认出 Quality 行时弹层可能还没弹出来，要连续不在 300ms 才放行。
+- **收尾**：无论成败，`finally` 里分发离开事件，等设置面板与子菜单**自己关闭**（不需要 Esc、不点击），确认弹层都消失后才撤掉透明样式——否则随后的 `captureVisibleTab` 可能把仍在淡出的面板截进图里。没认出 Quality 行时弹层可能还没弹出来，要连续不在 300ms 才放行。等关闭时只看**悬停之前页面上没有的**弹层：悬停前先把已有的 `[role="dialog"][class*="tux-popover"]`（及单选项）元素引用存在本地数组里（不改页面 DOM、不打属性），无关的常驻弹层不会让每次读取都等满 1.5s；若原本就开着的那个正是我们读到 Quality 行的面板，仍然等它关。局限：透明样式的选择器分不出哪个是我们打开的，所以读取期间那个常驻弹层也会一并透明，读完撤样式即恢复。
 - **时间上界**：`QUALITY_WAIT`：轮询间隔 50ms；等面板最多 1s、等子菜单最多 1s、等弹层关闭最多 1.5s，总上界 `QUALITY_READ_MAX_MS = 3.5s`。核对时面板约 0.2–0.3s 出现、子菜单约 0.1s 出现，正常情况远低于上界；Auto 比手选多一次子菜单悬停。
 - **失败行为**：找不到齿轮（页面不是直播间播放器）时什么都不碰，连样式都不注入；找不到 Quality 行、子菜单没出现、括号里没档位、任何一步抛错，都是 `quality: null`，**其它读数（人数、同期、画面矩形）照常**，截图与上传不受影响。上传时只有读到才带 `quality_tier` / `quality_auto`；后台对缺失、非法值一律按「没读到」处理（两列置空，`parseShotQuality`），**绝不因清晰度拒绝上传**。老版本扩展不传这两个字段，行为不变。
 - **弹窗**：确认页多一行「清晰度 720p」（自动档写「清晰度 720p（Auto）」；读不到写「清晰度 未知」）；这只是提示，不拦上传。
 
-**已知限制——画面矩形可能错位**：读数里的画面矩形（`clip`）是在读画质**之前**测的，而读画质最长要 ~3.5s（悬停、等面板、等关闭）。如果运营在这段时间里滚动页面或缩放窗口，矩形与随后截下的画面对不上，裁剪可能错位。正常情况下读取很快，影响很小；要彻底消除，需要把矩形测量挪到读取之后，或截图后再校验，目前没做。
+**读取顺序与剩余限制**：画面矩形（`clip`）、人数样本、`visualScale`、`viewportWidth` 与 `capturedAt` 都是在画质读取**完成、面板已关**之后才测的，所以它们贴近随后 `captureVisibleTab` 的那一刻，不会被读画质的等待拖得过期。剩下的限制是读取本身：最坏要 ~3.5s（悬停、等面板、等关闭），这段时间里页面不应滚动或缩放窗口；正常情况下读取很快，影响很小。
 
 > **验证状态（务必看）**
 > - **已验证**：真实 TikTok 直播间里，**从页面控制台**跑的脚本——合成悬停能展开设置面板；透明样式下面板不可见；手选档位与 Auto（`Auto(360p)`）两种情形都读到正确值；分发离开事件后面板与子菜单 1.5s 内自己关闭；全程 `document.activeElement` 仍是 `BODY`、`video.paused` 一直为 false、播放时间正常前进，没有任何可见异常（记录见 quality-recon.md 2.7 / 2.8）。读取函数本身另有单元测试，用假 DOM 覆盖各分支、`finally` 收尾与时间上界。

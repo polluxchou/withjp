@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_POPOVER_SELECTOR, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
 import { parseQualityTier } from './quality.ts'
-import { type QualityPage,type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
+import { FakeEl as QualityFakeEl, FakeEvent, type QualityPage, type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
 
 // ---- 假 DOM ----------------------------------------------------------------
 // Node 没有 MutationObserver / document，工厂只碰传进来的 win/doc，所以这里手搓够用的替身。
@@ -1189,4 +1189,92 @@ test('勾选项文字优先取 span.flex.justify-between（元素上别的文字
     return rs
   }
   assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: true })
+})
+
+test('aria-haspopup 落在 Quality 行本身（行内没有内层 [aria-haspopup]）：悬停那一行，Auto 子菜单照样解析成 Auto(360p)', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(360p)', rowHasPopup: true })
+  const before = page.doc.activeElement
+  const result = await qualityFactory(page.win, page.doc)()
+  assert.deepEqual(result, { tier: '360p', auto: true })
+  assertClean(page, before)
+  assert.ok(page.env.log.some((e) => e.target === 'menuitem' && e.type === 'mouseover'), '悬停事件发给了带 aria-haspopup 的行本身')
+  await assertNeverExposed(page)
+})
+
+// ---- 弹层关闭等待：读取之前就有的无关弹层不计入 ----------------------------------
+
+/** 一个与画质无关、读取前后一直开着的弹层（类名含 tux-popover，会被同一个选择器命中）。 */
+function addPersistentPopover(page: QualityPage, withRadio = false): QualityFakeEl {
+  const pop = new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-unrelated' })
+  if (withRadio) pop.add(new QualityFakeEl(page.env, 'div', { role: 'menuitemradio', 'aria-checked': 'false' }, 'something else'))
+  page.body.add(pop)
+  return pop
+}
+
+test('读取前就有一个无关的常驻弹层：不必等满 leaveMs，照常返回读到的值', async () => {
+  for (const opts of [{ value: '360p' }, { value: 'Auto', checked: 'Auto(720p)' }]) {
+    const page = makeQualityPage(opts)
+    const pop = addPersistentPopover(page)
+    const before = page.doc.activeElement
+    const result = await qualityFactory(page.win, page.doc)()
+    assert.deepEqual(result, opts.value === '360p' ? { tier: '360p', auto: false } : { tier: '720p', auto: true })
+    assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `读取 ${page.clock.now}ms：不该被常驻弹层拖到 leaveMs`)
+    assert.equal(page.state.panelOpen, false, '我们自己打开的面板返回时已经关了')
+    assert.equal(pop.parent, page.body, '无关的弹层没被动过（不移除、不改属性）')
+    assert.deepEqual(pop.attrs, { role: 'dialog', class: 'tux-popover-unrelated' })
+    assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0, '样式撤掉')
+    assert.equal(page.doc.activeElement, before)
+  }
+})
+
+test('常驻弹层里带 menuitemradio 也一样不计入（radios 同样只看新增的）', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  addPersistentPopover(page, true)
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+})
+
+test('常驻弹层读不到画质时也不拖：面板始终不出现 → 只等面板预算与 settle，不再叠加 leaveMs', async () => {
+  const page = makeQualityPage({ noPanel: true })
+  addPersistentPopover(page)
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.ok(page.clock.now <= QUALITY_WAIT.panelMs + QUALITY_WAIT.settleMs + QUALITY_WAIT.pollMs * 2, `${page.clock.now}ms`)
+})
+
+test('有常驻弹层，但我们打开的面板关不掉 → 仍然等到上界才放弃，值照样返回', async () => {
+  const page = makeQualityPage({ value: '720p', closeDelay: 60_000 })
+  addPersistentPopover(page)
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: false })
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `新开的弹层一直不关，必须等满 leaveMs（实际 ${page.clock.now}ms）`)
+  assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0)
+})
+
+test('读取期间新冒出来的无关弹层一直不走：等到上界（只认读取前就有的）', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  const real = page.doc.querySelectorAll
+  // 面板被我们悬停出来的同时，页面又弹了一个别的、一直不关的弹层
+  let added = false
+  page.doc.querySelectorAll = (s: string) => {
+    if (!added && page.state.panelOpen) {
+      added = true
+      page.body.add(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-late' }))
+    }
+    return real(s)
+  }
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.ok(added)
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+  assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
+})
+
+test('读取之前面板就已经开着（原本就有）：它正是我们读到的那个，关闭时仍要等它关掉', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  page.player.dispatchEvent(new FakeEvent('mouseover'))
+  await page.clock.idle()
+  assert.equal(page.state.panelOpen, true, '前置条件：面板已经开着')
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.equal(page.state.panelOpen, false, '返回时面板已关（不能因为它「原本就有」就不等）')
+  assert.equal(page.body.querySelectorAll('[role="dialog"]').length, 0)
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0)
 })

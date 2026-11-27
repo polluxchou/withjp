@@ -40,13 +40,23 @@ export function extensionProbeConfig(): ProbeConfig {
  *   断开放在 finally 里，中途抛错也不留 observer / 定时器。
  * - 附带 visualScale（visualViewport.scale）：触控板双指缩放时截图与元素坐标对不上。
  * - 画质档位 quality：QUALITY_FACTORY_SRC 悬停展开播放器设置面板读 Quality 行（面板透明、只发悬停/离开事件，
- *   不点击、不抢焦点），放在最后、独立 try：读不到就是 null，其它字段照常。面板关闭之后才返回，
- *   所以函数是 async —— chrome.scripting.executeScript 会等待它。
+ *   不点击、不抢焦点），放在最前、独立 try：读不到就是 null，其它字段照常。它最慢（最坏约 3.5s），
+ *   所以画面矩形、人数样本、缩放、宽度、capturedAt 都在它读完、面板关掉之后才量，保证贴近截图那一刻。
+ *   面板关闭之后才返回，所以函数是 async —— chrome.scripting.executeScript 会等待它。
  */
 export const PAGE_READER_SRC = `async function (win, doc, cfg) {
   var probeFactory = ${PROBE_FACTORY_SRC}
   var clipFactory = ${CLIP_FACTORY_SRC}
   var qualityFactory = ${QUALITY_FACTORY_SRC}
+  // 画质：先读，且读完（面板已关、样式已撤）才往下走 —— 这一步最慢（最坏约 3.5s），而后面的画面矩形、
+  // 人数、缩放、宽度、capturedAt 都是「截图那一刻」的快照，必须在它之后量，否则读的时候页面动了就过期。
+  // 弹窗随后要 captureVisibleTab，也不能把面板截进去。单独一个 try：任何失败只让 quality 为 null
+  var quality = null
+  try {
+    quality = await qualityFactory(win, doc)()
+  } catch (e) {
+    quality = null
+  }
   var clip = clipFactory(win, doc, { mute: false })
   // 探针装在一个临时宿主上而不是 window：读一次就扔，任何 window 上都不留 __lw——
   // 哪怕以后有人把注入改到 MAIN world，也碰不到分钟级采集器挂在页面上的那个 __lw
@@ -68,14 +78,6 @@ export const PAGE_READER_SRC = `async function (win, doc, cfg) {
   } finally {
     // 中途抛错也要断开（chatHost 非空时会挂 observer），不留尾巴
     if (host.__lw && typeof host.__lw.disconnect === 'function') host.__lw.disconnect()
-  }
-  // 画质：最后读，且读完（面板已关）才往下走 —— 弹窗随后要 captureVisibleTab，不能把面板截进去。
-  // 单独一个 try：任何失败只让 quality 为 null
-  var quality = null
-  try {
-    quality = await qualityFactory(win, doc)()
-  } catch (e) {
-    quality = null
   }
   var loc = (doc && doc.location) || win.location
   var vv = win.visualViewport

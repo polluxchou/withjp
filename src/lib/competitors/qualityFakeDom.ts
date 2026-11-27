@@ -184,6 +184,8 @@ export type QualityPageOpts = {
   noPanel?: boolean
   /** 悬停 Quality 行内层元素了也不出子菜单 */
   noSubmenu?: boolean
+  /** aria-haspopup 直接落在 Quality 的 menuitem 行上（而不是内层元素） */
+  rowHasPopup?: boolean
   panelDelay?: number
   submenuDelay?: number
   closeDelay?: number
@@ -224,10 +226,14 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
   function buildPanel(): FakeEl {
     const orient = el('div', { role: 'menuitem' }, 'Orientation')
     // Quality 行：menuitem 本身不带 aria-haspopup，内层 div 才带（给整行分发悬停没用）
-    inner = el('div', { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }).add(
+    const labelAndValue = [
       el('div', { class: 'box-border flex items-center' }).add(el('div', { class: 'text-inherit' }, opts.label ?? 'Quality')),
       el('div', { class: 'box-border flex items-center text-UIText3' }).add(el('div', { class: 'mr-4 text-inherit flex items-center' }, value)),
-    )
+    ]
+    // rowHasPopup：aria-haspopup 落在 menuitem 行本身（没有内层元素），读取函数要走 row.matches 那一支
+    inner = opts.rowHasPopup
+      ? el('div', { role: 'menuitem', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }).add(...labelAndValue)
+      : el('div', { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }).add(...labelAndValue)
     inner.on(HOVER_IN, () => {
       if (opts.noSubmenu || state.submenuOpen || !state.panelOpen) return
       clock.setTimeout(() => {
@@ -247,7 +253,7 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
         inner!.attrs['aria-expanded'] = 'true'
       }, opts.submenuDelay ?? 110)
     })
-    const quality = el('div', { role: 'menuitem' }).add(inner)
+    const quality = opts.rowHasPopup ? inner : el('div', { role: 'menuitem' }).add(inner)
     const pip = el('div', { role: 'menuitem' }, 'Picture-in-picture')
     return el('div', { role: 'dialog', class: 'tux-popover-abc' }).add(el('div', { class: 'setting-menu' }).add(orient, quality, pip))
   }

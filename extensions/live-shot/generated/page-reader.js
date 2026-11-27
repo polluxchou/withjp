@@ -479,8 +479,30 @@ export async function readLivePage(cfg) {
     return null
   }
   function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
-  // 弹层（设置面板或子菜单）与单选项都不在了
-  function popoversGone() { return !doc.querySelector(POPOVER_SEL) && !radios().length }
+  function snapshot(list) { return Array.prototype.slice.call(list || []) }
+  // 悬停之前就已经在页面上的弹层 / 单选项（别的功能的、常驻的）：只在本地数组里记着，不改页面 DOM、不打标记。
+  // 等关闭时忽略它们，免得一个无关的常驻弹层让每次读取都等满 LEAVE_MS。
+  // 已知局限：隐藏样式 HIDE_CSS 的选择器分不出哪个是我们打开的、哪个是原本就有的（不碰 DOM 就分不了），
+  // 所以读取期间那个无关的常驻弹层也会被一并透明化；撤样式后立刻恢复，不留痕迹。
+  var preExisting = []
+  var preRadios = []
+  // 弹层（设置面板或子菜单）与单选项都不在了；读取之前就有的不算
+  function popoversGone() {
+    var ps = snapshot(doc.querySelectorAll(POPOVER_SEL))
+    for (var i = 0; i < ps.length; i++) { if (preExisting.indexOf(ps[i]) < 0) return false }
+    var rs = radios()
+    for (var j = 0; j < rs.length; j++) { if (preRadios.indexOf(rs[j]) < 0) return false }
+    return true
+  }
+  // 原本就开着的弹层若正是我们读到的那个（行或勾选项就在里面），说明它是被我们的悬停撑着的，
+  // 关闭时必须等它，不能当成无关的常驻弹层
+  function claimOwn(node) {
+    var p = node && node.closest ? node.closest(POPOVER_SEL) : null
+    var k = p ? preExisting.indexOf(p) : -1
+    if (k >= 0) preExisting.splice(k, 1)
+    var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
+    if (r >= 0) preRadios.splice(r, 1)
+  }
   // 弹层要连续不在 settleMs 才返回（settleMs=0 = 一不在就返回）；最多等 maxMs。轮询次数计时，与 waitFor 同一上界
   async function waitGone(settleMs, maxMs) {
     var calm = 0
@@ -523,9 +545,12 @@ export async function readLivePage(cfg) {
       style.textContent = HIDE_CSS
       ;(doc.head || doc.documentElement).appendChild(style)
       hovered = true
+      // 悬停之前先记下已有的弹层（只存引用，不碰页面）
+      try { preExisting = snapshot(doc.querySelectorAll(POPOVER_SEL)); preRadios = snapshot(radios()) } catch (e0) { preExisting = []; preRadios = [] }
       fireAll(targets, HOVER)
       var found = await waitFor(findRow, PANEL_MS)
       if (found) {
+        claimOwn(found.row)
         var tier = parseTier(found.value)
         if (tier) {
           result = { tier: tier, auto: false }
@@ -535,6 +560,7 @@ export async function readLivePage(cfg) {
           if (inner) {
             fire(inner, HOVER)
             var checked = await waitFor(checkedRadio, SUBMENU_MS)
+            claimOwn(checked)
             var m = checked ? AUTO_TIER_RE.exec(radioText(checked)) : null
             var t2 = m ? parseTier(m[1]) : null
             result = t2 ? { tier: t2, auto: true } : null
@@ -559,6 +585,15 @@ export async function readLivePage(cfg) {
     return result
   }
 }
+  // 画质：先读，且读完（面板已关、样式已撤）才往下走 —— 这一步最慢（最坏约 3.5s），而后面的画面矩形、
+  // 人数、缩放、宽度、capturedAt 都是「截图那一刻」的快照，必须在它之后量，否则读的时候页面动了就过期。
+  // 弹窗随后要 captureVisibleTab，也不能把面板截进去。单独一个 try：任何失败只让 quality 为 null
+  var quality = null
+  try {
+    quality = await qualityFactory(win, doc)()
+  } catch (e) {
+    quality = null
+  }
   var clip = clipFactory(win, doc, { mute: false })
   // 探针装在一个临时宿主上而不是 window：读一次就扔，任何 window 上都不留 __lw——
   // 哪怕以后有人把注入改到 MAIN world，也碰不到分钟级采集器挂在页面上的那个 __lw
@@ -580,14 +615,6 @@ export async function readLivePage(cfg) {
   } finally {
     // 中途抛错也要断开（chatHost 非空时会挂 observer），不留尾巴
     if (host.__lw && typeof host.__lw.disconnect === 'function') host.__lw.disconnect()
-  }
-  // 画质：最后读，且读完（面板已关）才往下走 —— 弹窗随后要 captureVisibleTab，不能把面板截进去。
-  // 单独一个 try：任何失败只让 quality 为 null
-  var quality = null
-  try {
-    quality = await qualityFactory(win, doc)()
-  } catch (e) {
-    quality = null
   }
   var loc = (doc && doc.location) || win.location
   var vv = win.visualViewport

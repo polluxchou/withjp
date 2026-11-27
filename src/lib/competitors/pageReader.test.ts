@@ -26,6 +26,7 @@ function channel(title: string, items: FakeNode[]): FakeNode {
 }
 
 const CHAT_BOX = '[data-e2e="live-chat-container"]'
+const BASE_NOW = 1_760_000_000_000
 
 function makePage(channels?: FakeNode[], quality?: QualityPageOpts) {
   const video = { muted: false, volume: 1, videoWidth: 540, videoHeight: 960, readyState: 4, getBoundingClientRect: () => ({ x: 100, y: 0, width: 800, height: 900 }) }
@@ -51,7 +52,8 @@ function makePage(channels?: FakeNode[], quality?: QualityPageOpts) {
   const observers: { disconnected: boolean }[] = []
   const win: Record<string, unknown> = {
     innerWidth: 1600,
-    Date: { now: () => 1_760_000_000_000 },
+    // 挂了画质假 DOM 时，Date.now 跟着它的虚拟时钟走：能看出 capturedAt 是在画质读取之前还是之后打的
+    Date: { now: () => BASE_NOW + (q ? q.clock.now : 0) },
     JSON,
     setInterval: () => 1,
     clearInterval: () => {},
@@ -311,6 +313,60 @@ test('quality：读取期间不点击、不聚焦、不碰 video（静音/音量
   for (const bad of ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'focus', 'focusin']) assert.ok(!types.includes(bad), bad)
   assert.equal(video.muted, false)
   assert.equal(video.volume, 1)
+})
+
+test('读取顺序：画质读完（面板已关、样式已撤）之后才量 clip / 取 viewer 样本 / 读缩放与宽度 / 打 capturedAt', async () => {
+  const { win, doc, video, quality } = makePage(undefined, { value: 'Auto', checked: 'Auto(720p)' })
+  const q = quality!
+  const snaps: { what: string; at: number; dialogs: number; styles: number; panelOpen: boolean }[] = []
+  const snap = (what: string) =>
+    snaps.push({ what, at: q.clock.now, dialogs: q.body.querySelectorAll('[role="dialog"]').length, styles: q.head.children.length, panelOpen: q.state.panelOpen })
+
+  const realRect = video.getBoundingClientRect
+  video.getBoundingClientRect = () => { snap('clip'); return realRect() }
+  const realQuery = doc.querySelector
+  doc.querySelector = (s: string) => { if (s === CHAT_BOX) snap('viewer'); return realQuery(s) }
+  Object.defineProperty(win, 'innerWidth', { get() { snap('viewportWidth'); return 1600 } })
+  win.visualViewport = { get scale() { snap('visualScale'); return 1 } }
+  const dateObj = win.Date as { now: () => number }
+  const realNow = dateObj.now
+  dateObj.now = () => { snap('capturedAt'); return realNow() }
+
+  const r = await reader(win, doc, extensionProbeConfig())
+  assert.deepEqual(r.quality, { tier: '720p', auto: true })
+  for (const what of ['clip', 'viewer', 'viewportWidth', 'visualScale', 'capturedAt']) assert.ok(snaps.some((s) => s.what === what), `${what} 应当被量过`)
+
+  // 画质读取至少要花：面板 230ms 弹出 + 子菜单 110ms + 面板 300ms 关闭
+  const readEnd = 230 + 110 + 300
+  for (const s of snaps) {
+    assert.ok(s.at >= readEnd, `${s.what} 是在画质读取结束之前量的（虚拟时钟 ${s.at}ms）`)
+    assert.equal(s.dialogs, 0, `${s.what}：量的时候面板/子菜单还开着`)
+    assert.equal(s.panelOpen, false, `${s.what}：面板还没关`)
+    assert.equal(s.styles, 0, `${s.what}：隐藏样式还没撤`)
+  }
+  assert.ok(r.capturedAt - BASE_NOW >= readEnd, `capturedAt 必须不早于画质读取结束（${r.capturedAt - BASE_NOW}ms）`)
+  assert.equal(r.capturedAt, BASE_NOW + q.clock.now, '读取之后没有再被别的等待拖后')
+})
+
+test('读取顺序：画质失败（抛错 / 没面板）时其它字段照样在之后量，且仍不早于画质那段等待', async () => {
+  const { win, doc, quality } = makePage(undefined, { noPanel: true })
+  const r = await reader(win, doc, extensionProbeConfig())
+  assert.equal(r.quality, null)
+  assert.equal(r.viewer, '99')
+  assert.ok(r.capturedAt - BASE_NOW >= 1000, '面板预算（panelMs）耗尽之后才打 capturedAt')
+  assert.equal(quality!.head.children.length, 0)
+})
+
+test('读取顺序：探针（viewer 样本）抛错时，画质已经读完、面板已关、样式已撤；错误照旧向上抛', async () => {
+  const { win, doc, quality } = makePage(undefined, { value: '360p' })
+  const realQuery = doc.querySelector
+  doc.querySelector = (s: string) => {
+    if (s === CHAT_BOX) throw new Error('probe boom')
+    return realQuery(s)
+  }
+  await assert.rejects(() => reader(win, doc, extensionProbeConfig()), /probe boom/)
+  assert.equal(quality!.head.children.length, 0, '样式撤掉')
+  assert.equal(quality!.body.querySelectorAll('[role="dialog"]').length, 0, '面板已关')
 })
 
 test('quality：读不到时的总耗时有上界（popup 不会被卡住）', async () => {
