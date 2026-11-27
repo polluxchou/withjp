@@ -66,6 +66,24 @@ test('parseShotSearchQuery：quality 认带帧率的档位并规范化；格式�
   }
 })
 
+test('parseShotSearchQuery：quality 去重后 20 个放行、21 个 → too many quality values；重复值不占名额', () => {
+  const tiers = (n: number) => Array.from({ length: n }, (_, i) => `${360 + i}p`)
+  const qs = (vals: string[]) => vals.map((v) => `quality=${v}`).join('&')
+  const ok = q(qs(tiers(20)))
+  assert.ok(ok.ok)
+  assert.equal(ok.filters.qualities.length, 20)
+  const over = q(qs(tiers(21)))
+  assert.equal(over.ok, false)
+  if (!over.ok) assert.equal(over.error, 'too many quality values')
+  // unknown 也算一个：19 个档位 + unknown = 20 放行，再加 1 个就超
+  assert.equal(q(qs([...tiers(19), 'unknown'])).ok, true)
+  assert.equal(q(qs([...tiers(20), 'unknown'])).ok, false)
+  // 重复写同一个值很多次，去重后只有 1 个，放行
+  assert.equal(q(qs(Array(30).fill('720p'))).ok, true)
+  // 大小写不同的同一档位规范化后算同一个
+  assert.equal(q(qs([...tiers(20), '360P'])).ok, true)
+})
+
 test('parseShotSearchQuery：competitor 可重复、须是 uuid；children=0 关闭子账号', () => {
   const r = q(`competitor=${P}&competitor=${C1}&children=0`)
   assert.ok(r.ok)
