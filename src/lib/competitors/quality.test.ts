@@ -68,6 +68,43 @@ test('parseQualityAuto 认布尔与 true/false/1/0 字符串', () => {
   assert.equal(parseQualityAuto(null), null)
 })
 
+test('parseQualityAuto / parseShotQuality 规范化大小写与首尾空白：TRUE、" 1 " → true，false → false，yes → null', () => {
+  assert.equal(parseQualityAuto('TRUE'), true)
+  assert.equal(parseQualityAuto(' 1 '), true)
+  assert.equal(parseQualityAuto('False'), false)
+  assert.equal(parseQualityAuto(' 0\n'), false)
+  assert.equal(parseQualityAuto('false'), false)
+  for (const bad of ['yes', 'no', 'on', '2', '', '  ', 'truee', 1, 0, {}]) assert.equal(parseQualityAuto(bad), null, JSON.stringify(bad))
+  // 经 parseShotQuality 走同一套规范化
+  assert.deepEqual(parseShotQuality('720p', 'TRUE'), { tier: '720p', auto: true })
+  assert.deepEqual(parseShotQuality('720p', ' 1 '), { tier: '720p', auto: true })
+  assert.deepEqual(parseShotQuality('720p', 'false'), { tier: '720p', auto: false })
+  assert.deepEqual(parseShotQuality('720p', 'yes'), { tier: '720p', auto: null })
+})
+
+test('老式调用：只有 auto、档位缺失或非法 → 两列都是 null（auto 不能单独落库）', () => {
+  assert.deepEqual(parseShotQuality(undefined, 'true'), { tier: null, auto: null })
+  assert.deepEqual(parseShotQuality('', true), { tier: null, auto: null })
+  assert.deepEqual(parseShotQuality('auto', 'TRUE'), { tier: null, auto: null })
+  assert.deepEqual(parseShotQuality('4k', ' 1 '), { tier: null, auto: null })
+})
+
+test('parseQualityTier：前导 0 的高度（0720p）与 DB check 同一正则，只认格式、按字面保留；高度位数仍卡 3~4 位', () => {
+  // 格式闸门与迁移里的 check 约束一致（3~4 位数字），不做数值规范化：0720p 过闸并原样存、不会被改写成 720p
+  assert.equal(parseQualityTier('0720p'), '0720p')
+  assert.notEqual(parseQualityTier('0720p'), parseQualityTier('720p'))
+  assert.equal(parseQualityTier('00720p'), null)
+})
+
+test('parseQualityTier：首尾换行被当空白去掉，夹在中间的换行 / 制表符不行（不会带着控制字符进库或过滤串）', () => {
+  assert.equal(parseQualityTier('720p\n'), '720p')
+  assert.equal(parseQualityTier('\n720P60\r\n'), '720p60')
+  assert.equal(parseQualityTier('original\n'), 'original')
+  for (const bad of ['72\n0p', '720p\n60', '720\np', 'orig\ninal', '720p\n\n1']) assert.equal(parseQualityTier(bad), null, JSON.stringify(bad))
+  // 规范化之后的值本身不再含空白
+  assert.doesNotMatch(parseQualityTier('720p\n') ?? '', /\s/)
+})
+
 test('parseShotQuality：tier 非法时 auto 一并置 null', () => {
   assert.deepEqual(parseShotQuality('bogus', true), { tier: null, auto: null })
   assert.deepEqual(parseShotQuality(null, false), { tier: null, auto: null })
