@@ -1,7 +1,7 @@
 // src/components/competitors/ShotLightbox.tsx
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { useCanDeleteOwned } from '@/lib/auth/useCurrentUser'
 import { Camera, ChevronDown, ChevronLeft, ChevronRight, Download, Info, Loader2, Maximize2, Minimize2, Package, Pencil, Trash2, X } from 'lucide-react'
@@ -17,6 +17,7 @@ import { fetchBytes, saveBlob } from '@/lib/competitors/downloadFile'
 import { buildZip } from '@/lib/competitors/zip'
 import { formatDayTimeInZone, zonedHm } from '@/lib/time/zonedTime'
 import { lockViewportScroll } from '@/lib/ui/scrollLock'
+import { useDialogFocus } from '@/lib/ui/useDialogFocus'
 import { useShotTagLabel } from './useShotTagLabel'
 import { useRegionZone } from './live/useRegionZone'
 import { shotQualityTier } from '@/lib/competitors/quality'
@@ -269,6 +270,11 @@ export default function ShotLightbox({
   // (window.scrollTo 会给假阴性),都写在 lib/ui/scrollLock.ts 的头注释里。
   useEffect(() => lockViewportScroll(), [])
 
+  // 焦点：挂载时记下触发元素并把焦点移进对话框，Tab 只在框内循环，卸载（任何关闭路径）时还回去。
+  // 不做的话 Tab 会走到被遮住的页面上，读屏也不知道对话框已经打开。判据在 lib/ui/focusTrap.ts。
+  const dialogRef = useRef<HTMLDivElement>(null)
+  useDialogFocus(dialogRef)
+
   if (!selected) return null
 
   const atStart = index <= 0
@@ -383,15 +389,21 @@ export default function ShotLightbox({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-3 py-3"
+      ref={dialogRef}
+      // tabIndex={-1}:打开时程序化聚焦的落点,不进 Tab 序列。落点本身不画 ring(同 ui/Modal.tsx 的例外),
+      // 里面真正可聚焦的控件各自带 focus-visible 环。
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-3 py-3 focus:outline-none"
       onClick={onClose}
       role="dialog"
+      aria-modal="true"
       aria-label={selected.shot_on ?? t('undated')}
     >
       {/*
-        不写 aria-modal:本仓约定是没有 focus trap 就不许声明它
-        (见 tasks/page.tsx 的同款注释),否则等于骗读屏说外面已经 inert。
-        全套 focus trap 在 components/ui/Modal.tsx,这里用不上,Esc 关闭已够。
+        aria-modal 可以写,是因为圈定是完整的:useDialogFocus 把焦点移进来、Tab 只在框内循环、
+        关闭时还回去(本仓约定:没有 focus trap 就不许声明它,见 tasks/page.tsx 的同款注释,
+        否则等于骗读屏说外面已经 inert)。这里没有 portal 出去的子层,框内就是全部可聚焦元素。
+        若以后在灯箱里加了 portal 的弹层(下拉、日期选择),要么让它也留在框内,要么先改 useDialogFocus。
       */}
 
       {/* 错误浮条。绝对定位所以不占流、不顶版式;放在这一层而不是编辑区里面,是因为

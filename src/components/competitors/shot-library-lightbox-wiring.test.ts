@@ -19,6 +19,37 @@ test('截图库：缩略图网格仍按分组原序（最新在前），不被�
   assert.doesNotMatch(VIEW, /shotsForLightbox\(g\.shots\)/)
 })
 
+const LIGHTBOX = read('./ShotLightbox.tsx')
+const HOOK = read('../../lib/ui/useDialogFocus.ts')
+
+test('灯箱焦点：对话框容器挂 ref + tabIndex={-1} 并交给 useDialogFocus（相册与截图库共用这一个灯箱）', () => {
+  assert.match(LIGHTBOX, /import \{ useDialogFocus \} from '@\/lib\/ui\/useDialogFocus'/)
+  assert.match(LIGHTBOX, /useDialogFocus\(dialogRef\)/)
+  const dialog = LIGHTBOX.slice(LIGHTBOX.indexOf('ref={dialogRef}') - 10, LIGHTBOX.indexOf('aria-label={selected.shot_on'))
+  assert.match(dialog, /ref=\{dialogRef\}/)
+  assert.match(dialog, /tabIndex=\{-1\}/)
+  assert.match(dialog, /role="dialog"/)
+})
+
+test('灯箱焦点：aria-modal 只在圈定完整时才写——hook 必须同时有记住/还焦点与 Tab 循环', () => {
+  assert.match(LIGHTBOX, /aria-modal="true"/)
+  assert.match(HOOK, /document\.activeElement/, '挂载时记住触发元素')
+  assert.match(HOOK, /\.focus\(\{ preventScroll: true \}\)/, '挂载时把焦点移进容器')
+  assert.match(HOOK, /restoreFocus\(previous\)/, '卸载时还焦点')
+  assert.match(HOOK, /nextTabTarget/, 'Tab 循环走纯函数判据')
+  assert.match(HOOK, /e\.key !== 'Tab'/)
+  assert.match(HOOK, /removeEventListener\('keydown'/, '监听必须随卸载移除')
+})
+
+test('灯箱焦点：灯箱里没有 portal 出去的子层（有的话圈定会把焦点从它那里拉回来）', () => {
+  assert.doesNotMatch(LIGHTBOX, /createPortal/)
+})
+
+test('灯箱焦点：Esc / 方向键处理仍挂在 window 上，容器聚焦不影响它（方向键只在 INPUT/TEXTAREA 里让位）', () => {
+  assert.match(LIGHTBOX, /window\.addEventListener\('keydown', onKey\)/)
+  assert.match(LIGHTBOX, /tag === 'INPUT' \|\| tag === 'TEXTAREA'/)
+})
+
 test('截图库：点开的那张按 id 传入（initialId）与 lightboxDateKey 取日期，仍是被点那张', () => {
   assert.match(VIEW, /setOpen\(\{ groupKey: g\.key, shotId: s\.id \}\)/)
   assert.match(VIEW, /initialId=\{open\.shotId\}/)
