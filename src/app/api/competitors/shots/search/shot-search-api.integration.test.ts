@@ -7,7 +7,7 @@ import {
   type ShotSearchHandlerDeps,
   type ShotSearchPage,
 } from '../../../../../lib/competitors/shotSearchService.ts'
-import { SHOT_SEARCH_PAGE_SIZE, decodeCursor, encodeCursor } from '../../../../../lib/competitors/shotSearchQuery.ts'
+import { SHOT_SEARCH_PAGE_SIZE, decodeCursor, encodeCursor, expandCompetitorIds } from '../../../../../lib/competitors/shotSearchQuery.ts'
 import { COMPETITORS_SCOPE, scopeAllows } from '../../../../../lib/auth/access-scope.ts'
 import { compare, evalExpr } from '../../../../../lib/competitors/postgrestOrFake.ts'
 import { liveSpansOf, type LiveSpan } from '../../../../../lib/competitors/liveSessions.ts'
@@ -474,6 +474,66 @@ test('展开子账号后 300 个放行、301 个 → 400 too many accounts，不
   // children=0 不展开，不受这条限制
   const noKids = setup({ competitor_shots: [shot(1)], competitors: familyOf(300) })
   assert.equal((await noKids.get(`competitor=${PARENT}&children=0`)).status, 200)
+})
+
+// 展开子账号只读「以所选账号为 parent_id」的行，不再每页整表读取竞品表；
+// 展开结果必须与旧做法（读全表再 expandCompetitorIds）逐个一致。
+type CompRow = { id: string; handle: string; display_name: string | null; parent_id: string | null; region: string | null }
+
+/** 固定种子的伪随机：主账号、子账号、孙账号（库里不该有，但旧展开只看一层，新做法也必须只看一层）、无关账号混在一起。 */
+function messyCompetitors(n: number): CompRow[] {
+  let seed = 12345
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
+  const rows: CompRow[] = []
+  for (let i = 0; i < n; i++) {
+    const parent = i < 8 || rnd() < 0.2 ? null : rows[Math.floor(rnd() * rows.length)].id
+    rows.push({ id: uid('eeeeeeee', i + 1), handle: `h${i}`, display_name: null, parent_id: parent, region: null })
+  }
+  return rows
+}
+
+test('展开子账号：只按 parent_id in (所选) 读竞品表，且展开结果与整表展开逐个一致', async () => {
+  const comps = messyCompetitors(55)
+  const shots = comps.map((c, i) => shot(i + 1, { competitor_id: c.id, shot_on: '2026-11-02' }))
+  const selections = [[comps[0].id], [comps[0].id, comps[3].id, comps[5].id], [comps[20].id], [comps[1].id, comps[40].id], [uid('ffffffff', 1)]]
+  for (const sel of selections) {
+    const t = setup({ competitor_shots: shots, competitors: comps })
+    const r = await t.get(sel.map((id) => `competitor=${id}`).join('&'))
+    assert.equal(r.status, 200)
+    const got = pageOf(r.body).shots.map((x) => x.competitor_id).sort()
+    const expected = expandCompetitorIds(sel, comps, true).filter((id) => comps.some((c) => c.id === id)).sort()
+    assert.deepEqual(got, expected)
+    const compQueries = t.queries.filter((x) => x.table === 'competitors')
+    assert.ok(compQueries.length > 0)
+    for (const cq of compQueries) assert.deepEqual(cq.filters, [`parent_id in ${sel.length}`])
+  }
+})
+
+test('展开后 300 个的上限与整表展开口径一致（多个主账号合计）', async () => {
+  const P2 = uid('aaaaaaaa', 9)
+  const kids = (parent: string, n: number, base: number): CompRow[] =>
+    Array.from({ length: n }, (_, i) => ({ id: uid('cccccccc', base + i), handle: `k${base + i}`, display_name: null, parent_id: parent, region: null }))
+  const mk = (n1: number, n2: number): CompRow[] => [
+    { id: PARENT, handle: 'p', display_name: null, parent_id: null, region: null },
+    { id: P2, handle: 'p2', display_name: null, parent_id: null, region: null },
+    ...kids(PARENT, n1, 1),
+    ...kids(P2, n2, 1000),
+    ...kids(LONE, 50, 2000), // 别人家的子账号，不该被展开进来
+  ]
+  const sel = `competitor=${PARENT}&competitor=${P2}`
+  for (const [n1, n2, expectOk] of [[149, 149, true], [150, 149, false]] as const) {
+    const comps = mk(n1, n2)
+    const full = expandCompetitorIds([PARENT, P2], comps, true)
+    assert.equal(full.length <= 300, expectOk)
+    const t = setup({ competitor_shots: [shot(1)], competitors: comps })
+    const r = await t.get(sel)
+    assert.equal(r.status, expectOk ? 200 : 400)
+    if (expectOk) {
+      assert.deepEqual(t.queries.find((x) => x.table === 'competitor_shots')!.filters.filter((f) => f.startsWith('competitor_id')), [`competitor_id in ${full.length}`])
+    } else {
+      assert.deepEqual(r.body, { data: null, error: 'too many accounts' })
+    }
+  }
 })
 
 // ---------- 6. 翻页 ----------

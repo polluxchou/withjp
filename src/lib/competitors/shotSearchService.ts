@@ -101,11 +101,20 @@ function checkExpanded(ids: string[]): ServiceResult<string[]> {
 }
 
 export function createShotSearchService(db: ShotSearchDb) {
-  /** 选了主播且要带子账号时才读竞品表；不限主播或不带子账号都不需要。 */
+  /**
+   * 选了主播且要带子账号时才读竞品表；不限主播或不带子账号都不需要。
+   * 只读 parent_id 落在所选账号里的行（主—子只有一层，与 expandCompetitorIds 看的是同一批行），不整表读取。
+   * 所选账号个数已被 MAX_COMPETITOR_PARAMS 卡在 50 以内，`.in()` 的 URL 不会过长。
+   */
   async function resolveCompetitorIds(filters: ShotSearchFilters): Promise<ServiceResult<string[]>> {
     if (filters.competitorIds.length === 0 || !filters.includeChildren) return checkExpanded(filters.competitorIds)
     const res = await fetchAllRows((from, to) =>
-      db.from('competitors').select('id, parent_id').order('id', { ascending: true }).range(from, to),
+      db
+        .from('competitors')
+        .select('id, parent_id')
+        .in('parent_id', filters.competitorIds)
+        .order('id', { ascending: true })
+        .range(from, to),
     )
     if (res.error) return err('db_error', res.error.message)
     const rows = (res.data ?? []) as { id: string; parent_id: string | null }[]
