@@ -43,7 +43,7 @@ export function extensionProbeConfig(): ProbeConfig {
  *   不点击、不抢焦点），放在最前、独立 try：读不到就是 null，其它字段照常。它最慢（按真实时间最坏约 4s），
  *   所以画面矩形、人数样本、缩放、宽度、capturedAt 都在它读完、面板关掉之后才量，保证贴近截图那一刻。
  *   面板关闭之后才返回，所以函数是 async —— chrome.scripting.executeScript 会等待它。
- *   面板两轮离开都关不掉时返回 panelStuck: true（quality 为 null），隐藏样式留在页面上由页内轮询稍后撤（最多 10s）。
+ *   面板两轮离开都关不掉时另报 panelStuck: true（读到的档位照样返回），隐藏样式留在页面上由页内轮询稍后撤（最多 10s）。
  */
 export const PAGE_READER_SRC = `async function (win, doc, cfg) {
   var probeFactory = ${PROBE_FACTORY_SRC}
@@ -53,7 +53,7 @@ export const PAGE_READER_SRC = `async function (win, doc, cfg) {
   // 人数、缩放、宽度、capturedAt 都是「截图那一刻」的快照，必须在它之后量，否则读的时候页面动了就过期。
   // 弹窗随后要 captureVisibleTab，也不能把面板截进去。单独一个 try：任何失败只让 quality 为 null
   var quality = null
-  // 面板两轮离开都没关掉：quality 记 null，隐藏样式留在页面上（面板仍透明）由页内轮询稍后撤，popup 据此提示
+  // 面板两轮离开都没关掉：档位照样用，隐藏样式留在页面上（面板仍透明）由页内轮询稍后撤，popup 据此提示
   var panelStuck = false
   try {
     var q = await qualityFactory(win, doc)()

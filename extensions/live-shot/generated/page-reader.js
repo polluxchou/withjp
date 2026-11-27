@@ -657,7 +657,7 @@ export async function readLivePage(cfg) {
       // 等的是弹层本身，不是 Quality 行：行没认出来（新标签、值为空、面板迟到）时也不能提前撤样式，
       // 否则 popup 随后的 captureVisibleTab 会截到可见的面板。没认出行 = 弹层可能还没弹，要连续不在 settleMs 才放行。
       // 第一轮没等到：再发一轮离开（这回也发给 Quality 行本身，外加一次页面左上角的指针移动——不点击），再等一小段。
-      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；quality 记 null，panelStuck 报给 popup。
+      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；读到的档位照样返回，panelStuck 报给 popup。
       try {
         if (hovered) {
           var settle = found ? 0 : SETTLE_MS
@@ -679,14 +679,15 @@ export async function readLivePage(cfg) {
         try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
       }
     }
-    return { quality: stuck ? null : result, panelStuck: stuck }
+    // 卡住只说明面板没关、样式还压着它；档位是离开之前从我们自己的行/勾选项读的，照样返回
+    return { quality: result, panelStuck: stuck }
   }
 }
   // 画质：先读，且读完（面板已关、样式已撤；卡住时样式留着、面板仍透明）才往下走 —— 这一步最慢（最坏约 4s），而后面的画面矩形、
   // 人数、缩放、宽度、capturedAt 都是「截图那一刻」的快照，必须在它之后量，否则读的时候页面动了就过期。
   // 弹窗随后要 captureVisibleTab，也不能把面板截进去。单独一个 try：任何失败只让 quality 为 null
   var quality = null
-  // 面板两轮离开都没关掉：quality 记 null，隐藏样式留在页面上（面板仍透明）由页内轮询稍后撤，popup 据此提示
+  // 面板两轮离开都没关掉：档位照样用，隐藏样式留在页面上（面板仍透明）由页内轮询稍后撤，popup 据此提示
   var panelStuck = false
   try {
     var q = await qualityFactory(win, doc)()

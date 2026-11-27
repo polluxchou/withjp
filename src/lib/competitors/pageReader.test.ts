@@ -369,10 +369,10 @@ test('读取顺序：探针（viewer 样本）抛错时，画质已经读完、�
   assert.equal(quality!.body.querySelectorAll('[role="dialog"]').length, 0, '面板已关')
 })
 
-test('quality：面板卡住（两轮离开都关不掉）→ quality null、panelStuck true，样式留着（面板仍透明），其它字段照常', async () => {
+test('quality：面板卡住（两轮离开都关不掉）→ 读到的档位照样返回、panelStuck true，样式留着（面板仍透明），其它字段照常', async () => {
   const { win, doc, quality } = makePage(undefined, { value: '720p', stickyLeaves: Infinity, autoCloseAt: 6000 })
   const r = await reader(win, doc, extensionProbeConfig())
-  assert.equal(r.quality, null)
+  assert.deepEqual(r.quality, { tier: '720p', auto: false })
   assert.equal(r.panelStuck, true)
   assert.equal(r.viewer, '99')
   assert.equal(r.clip.ready, true)

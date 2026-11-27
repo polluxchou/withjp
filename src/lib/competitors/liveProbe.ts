@@ -577,7 +577,7 @@ export const QUALITY_HIDE_CSS = QUALITY_POPOVER_SELECTOR + '{opacity:0!important
  * 事件不传 view：两个世界包的是同一个 window，但隔离世界里拿到的是另一层包装，
  * 把它塞进页面世界的事件里会怎样没验证过，省掉最稳。
  * 档位判据与 quality.ts 的 parseQualityTier 同一规则，在这里内联（字符串内零 import）。
- * 任何一步失败（找不到齿轮、面板/子菜单没出现、括号里没档位、抛错）都是 quality: null。
+ * 任何一步失败（找不到齿轮、面板/子菜单没出现、括号里没档位、抛错）都是 quality: null；面板卡住不算失败，读到的档位照样返回、另报 panelStuck。
  * 每次调用的状态（读取前已有的弹层、截止时刻、样式节点）都在这一次调用的闭包里，两次读取重叠也互不影响；
  * 不在 window 上挂任何东西，唯一可能留下的是面板卡住时那一个会自行到期的清理轮询。
  */
@@ -820,7 +820,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       // 等的是弹层本身，不是 Quality 行：行没认出来（新标签、值为空、面板迟到）时也不能提前撤样式，
       // 否则 popup 随后的 captureVisibleTab 会截到可见的面板。没认出行 = 弹层可能还没弹，要连续不在 settleMs 才放行。
       // 第一轮没等到：再发一轮离开（这回也发给 Quality 行本身，外加一次页面左上角的指针移动——不点击），再等一小段。
-      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；quality 记 null，panelStuck 报给 popup。
+      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；读到的档位照样返回，panelStuck 报给 popup。
       try {
         if (hovered) {
           var settle = found ? 0 : SETTLE_MS
@@ -842,6 +842,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
         try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
       }
     }
-    return { quality: stuck ? null : result, panelStuck: stuck }
+    // 卡住只说明面板没关、样式还压着它；档位是离开之前从我们自己的行/勾选项读的，照样返回
+    return { quality: result, panelStuck: stuck }
   }
 }`

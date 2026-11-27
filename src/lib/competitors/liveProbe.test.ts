@@ -1184,12 +1184,12 @@ test('第一轮离开没关掉、重试那一轮关了 → 正常结果，样式
   await assertNeverExposed(page)
 })
 
-test('面板一直关不掉：quality 为 null、panelStuck，返回时样式仍在（面板透明），弹层关了轮询立刻撤样式', async () => {
+test('面板一直关不掉：读到的档位照样返回、panelStuck，返回时样式仍在（面板透明），弹层关了轮询立刻撤样式', async () => {
   const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 7000 })
   const before = page.doc.activeElement
   const r = await rawQualityFactory(page.win, page.doc)()
   const returnedAt = page.clock.now
-  assert.deepEqual(r, { quality: null, panelStuck: true })
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: true })
   assert.ok(returnedAt <= QUALITY_READ_MAX_MS, `${returnedAt}ms`)
   assert.equal(page.state.panelOpen, true, '前置：面板还开着')
   assert.equal(page.styles().length, 1, '样式留着，面板仍是透明的')
@@ -1210,7 +1210,7 @@ test('面板永远关不掉：样式最多留 cleanupMaxMs，到点无论如何�
   const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', stickyLeaves: Infinity })
   const r = await rawQualityFactory(page.win, page.doc)()
   const returnedAt = page.clock.now
-  assert.deepEqual(r, { quality: null, panelStuck: true })
+  assert.deepEqual(r, { quality: { tier: '720p', auto: true }, panelStuck: true })
   assert.equal(page.styles().length, 1)
   await page.clock.idle()
   assert.equal(page.styles().length, 0, '到硬上限撤掉')
@@ -1224,7 +1224,7 @@ test('两次读取重叠（第一次卡住后清理轮询还在跑、或两次�
   const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 9000 })
   const read = rawQualityFactory(page.win, page.doc)
   const a = await read()
-  assert.equal(a.panelStuck, true)
+  assert.deepEqual(a, { quality: { tier: '720p', auto: false }, panelStuck: true })
   const b = await rawQualityFactory(page.win, page.doc)()
   assert.equal(b.panelStuck, true)
   assert.equal(page.styles().length, 2, '两次各留一份')
@@ -1435,7 +1435,7 @@ test('常驻弹层读不到画质时也不拖：面板始终不出现 → 只等
 test('有常驻弹层，但我们打开的面板关不掉 → 等满两轮离开才放弃，按卡住处理（样式留着）', async () => {
   const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 5000 })
   addPersistentPopover(page)
-  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: true })
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '720p', auto: false }, panelStuck: true })
   assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs, `新开的弹层一直不关，必须等满两轮（实际 ${page.clock.now}ms）`)
   assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
   assert.equal(page.styles().length, 1)
@@ -1455,7 +1455,7 @@ test('读取期间新冒出来的无关弹层一直不走：等满两轮、按�
     }
     return real(s)
   }
-  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: true }, '新冒出来的弹层分不出是不是我们的，按卡住处理')
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: true }, '新冒出来的弹层分不出是不是我们的，按卡住处理')
   assert.ok(added)
   assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
   assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
