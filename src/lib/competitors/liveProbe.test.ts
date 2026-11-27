@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
-import { type QualityPage, type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
+import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_POPOVER_SELECTOR, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
+import { parseQualityTier } from './quality.ts'
+import { type QualityPage,type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
 
 // ---- 假 DOM ----------------------------------------------------------------
 // Node 没有 MutationObserver / document，工厂只碰传进来的 win/doc，所以这里手搓够用的替身。
@@ -1104,4 +1105,88 @@ test('面板关得慢（1.4s）也等它关了再返回；超过预算则不再�
   assert.deepEqual(await qualityFactory(stuck.win, stuck.doc)(), { tier: '720p', auto: false }, '关不掉也不能卡住，值照样返回')
   assert.equal(stuck.head.children.filter((c) => c.tag === 'style').length, 0)
   assert.ok(stuck.clock.now <= QUALITY_READ_MAX_MS)
+})
+
+/** 读完（含页面里还挂着的计时器跑完）之后：弹层从来没有在没有样式的情况下露出来过，也没有留下。 */
+async function assertNeverExposed(page: QualityPage) {
+  await page.clock.idle()
+  assert.equal(page.state.visibleWithoutStyle, false, '弹层出现时样式必须在')
+  assert.equal(page.state.styleRemovedWhileOpen, false, '样式不能在弹层还开着时撤掉')
+  assert.equal(page.body.querySelectorAll('[role="dialog"]').length, 0, '不能留下弹层')
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0, '样式最终要撤掉')
+}
+
+test('面板弹出来了但 Quality 行认不出（值 4K、标签 Foo）→ null，样式留到弹层关掉才撤', async () => {
+  const page = makeQualityPage({ value: '4K', label: 'Foo' })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.equal(page.state.panelOpen, false, '返回时弹层已经关了')
+  assertClean(page, before)
+  await assertNeverExposed(page)
+})
+
+test('面板弹得比 panelMs 还晚（1200ms）：样式不提前撤，弹层从没露出来过', async () => {
+  const page = makeQualityPage({ value: '360p', panelDelay: 1200 })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null, '迟到的面板读不到，但不能因此露馅')
+  assert.ok(page.env.log.some((e) => e.type === 'mouseleave'))
+  assertClean(page, before)
+  await assertNeverExposed(page)
+})
+
+test('Quality 行值为空：同样等弹层关掉才撤样式', async () => {
+  for (const opts of [{ value: ' ', label: 'Quality' }, { value: '', label: '' }]) {
+    const page = makeQualityPage(opts)
+    assert.equal(await qualityFactory(page.win, page.doc)(), null)
+    await assertNeverExposed(page)
+  }
+})
+
+test('隐藏样式的选择器命中设置面板与子菜单，且与弹层选择器同源', async () => {
+  assert.ok(QUALITY_HIDE_CSS.startsWith(QUALITY_POPOVER_SELECTOR + '{'))
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  const realAll = page.doc.querySelectorAll
+  const matched = new Set<string>()
+  page.doc.querySelectorAll = (sel: string) => {
+    // 子菜单已经出现的这一刻：两个弹层都在，逐个核对选择器
+    if (sel === '[role="menuitemradio"]' && page.radiosBox && page.dialog) {
+      for (const [name, d] of [['panel', page.dialog], ['submenu', page.radiosBox]] as const) {
+        assert.ok(d.matches(QUALITY_POPOVER_SELECTOR), `${name} 应被隐藏样式命中`)
+        matched.add(name)
+      }
+    }
+    return realAll(sel)
+  }
+  await qualityFactory(page.win, page.doc)()
+  assert.deepEqual([...matched].sort(), ['panel', 'submenu'])
+})
+
+test('内联档位解析与 parseQualityTier 同一规则（对拍）', async () => {
+  const inputs = ['original', 'Original ', '720p', '720P60', '1080p60', '360p', '4k', '1080', 'p60', '720p 60', '0p', '12345p', '99p', '720p6', '720pp', 'highest', 'original1', '']
+  for (const raw of inputs) {
+    const want = parseQualityTier(raw)
+    const { result } = await readQuality({ value: raw })
+    assert.deepEqual(result, want ? { tier: want, auto: false } : null, JSON.stringify(raw))
+  }
+})
+
+test('Automatic / autoplay 不是 Auto：不进子菜单、读不到；Auto 与「自动」照旧', async () => {
+  for (const value of ['Automatic', 'autoplay']) {
+    const page = makeQualityPage({ value, checked: 'Auto(720p)', label: 'Quality' })
+    assert.equal(await qualityFactory(page.win, page.doc)(), null, value)
+    assert.equal(page.state.submenuOpen, false)
+  }
+  assert.deepEqual((await readQuality({ value: 'Auto', checked: 'Auto(720p)' })).result, { tier: '720p', auto: true })
+  assert.deepEqual((await readQuality({ value: '自动', checked: '自动(720p)' })).result, { tier: '720p', auto: true })
+})
+
+test('勾选项文字优先取 span.flex.justify-between（元素上别的文字不参与解析）', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  const realAll = page.doc.querySelectorAll
+  page.doc.querySelectorAll = (sel: string) => {
+    const rs = realAll(sel)
+    if (sel === '[role="menuitemradio"]') for (const r of rs) if (r.getAttribute('aria-checked') === 'true') r.text = 'selected '
+    return rs
+  }
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: true })
 })

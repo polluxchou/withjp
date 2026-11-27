@@ -79,6 +79,12 @@ export class FakeEl {
     const re = /\[([\w-]+)(?:(\*?)="([^"]*)")?\]|\.([\w-]+)/g
     let m: RegExpExecArray | null
     let consumed = 0
+    const tagM = /^[a-z][a-z0-9]*/.exec(sel)
+    if (tagM) {
+      if (this.tag !== tagM[0]) return false
+      consumed += tagM[0].length
+      re.lastIndex = tagM[0].length
+    }
     while ((m = re.exec(sel))) {
       consumed += m[0].length
       if (m[4]) {
@@ -133,6 +139,7 @@ export function makeClock() {
   const timers: { at: number; seq: number; fn: () => void }[] = []
   let seq = 0
   let pumping = false
+  let idleWaiters: (() => void)[] = []
   const clock = {
     now: 0,
     setTimeout(fn: () => void, ms: number): number {
@@ -143,11 +150,21 @@ export function makeClock() {
       }
       return seq
     },
+    /** 等所有挂着的计时器（包括页面模拟里还没触发的）都跑完。 */
+    idle(): Promise<void> {
+      return pumping || timers.length ? new Promise((r) => idleWaiters.push(r)) : Promise.resolve()
+    },
   }
   function pump() {
     timers.sort((a, b) => a.at - b.at || a.seq - b.seq)
     const t = timers.shift()
-    if (!t) { pumping = false; return }
+    if (!t) {
+      pumping = false
+      const ws = idleWaiters
+      idleWaiters = []
+      for (const w of ws) w()
+      return
+    }
     clock.now = Math.max(clock.now, t.at)
     t.fn()
     setImmediate(pump)
@@ -185,8 +202,14 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
   const html = el('html').add(head, body)
   env.active = body
 
-  const state = { panelOpen: false, submenuOpen: false, hoverCount: 0, visibleWithoutStyle: false }
+  const state = { panelOpen: false, submenuOpen: false, hoverCount: 0, visibleWithoutStyle: false, styleRemovedWhileOpen: false }
   const hideStyleOn = () => head.children.some((c) => c.tag === 'style' && c.textContent === QUALITY_HIDE_CSS)
+
+  // 样式在弹层还开着时被撤掉 = 弹层会可见地露出来
+  head.removeChild = (k: FakeEl) => {
+    if (k.tag === 'style' && (state.panelOpen || state.submenuOpen)) state.styleRemovedWhileOpen = true
+    k.remove()
+  }
 
   const gear = el('div', { 'data-e2e': 'control-setting' })
   const player = el('div', { 'data-e2e': 'player-settings', role: 'button' }).add(gear)

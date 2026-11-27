@@ -424,10 +424,13 @@ export async function readLivePage(cfg) {
   var SUBMENU_MS = 1000
   var LEAVE_MS = 1500
   var HIDE_CSS = "[role=\"dialog\"][class*=\"tux-popover\"]{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}"
+  var SETTLE_MS = 300
+  var POPOVER_SEL = "[role=\"dialog\"][class*=\"tux-popover\"]"
   // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
   var TIER_RE = /^(?:original|(\d{3,4})p(\d{2,3})?)$/
   var LABEL_RE = /quality|画质|畫質|画質|清晰度/i
-  var AUTO_RE = /^(?:auto|自动|自動|オート)/i
+  // 后面不能紧跟英文字母：automatic / autoplay 不是 Auto
+  var AUTO_RE = /^(?:auto|自动|自動|オート)(?![a-z])/i
   var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\s*[（(]\s*([^）)]*?)\s*[）)]$/i
   var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
   var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
@@ -458,6 +461,7 @@ export async function readLivePage(cfg) {
       target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
     }
   }
+  // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
   function fireAll(targets, seq) {
     for (var i = 0; i < targets.length; i++) { try { fire(targets[i], seq) } catch (e) {} }
   }
@@ -475,6 +479,26 @@ export async function readLivePage(cfg) {
     return null
   }
   function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
+  // 弹层（设置面板或子菜单）与单选项都不在了
+  function popoversGone() { return !doc.querySelector(POPOVER_SEL) && !radios().length }
+  // 弹层要连续不在 settleMs 才返回（settleMs=0 = 一不在就返回）；最多等 maxMs。轮询次数计时，与 waitFor 同一上界
+  async function waitGone(settleMs, maxMs) {
+    var calm = 0
+    for (var t = 0; ; t += POLL_MS) {
+      if (popoversGone()) {
+        if (calm >= settleMs) return true
+        calm += POLL_MS
+      } else {
+        calm = 0
+      }
+      if (t + POLL_MS > maxMs) return false
+      await sleep(POLL_MS)
+    }
+  }
+  function radioText(r) {
+    var sp = r.querySelector ? r.querySelector('span.flex.justify-between') : null
+    return textOf(sp) || textOf(r)
+  }
   function checkedRadio() {
     var rs = radios()
     for (var i = 0; i < rs.length; i++) {
@@ -507,11 +531,11 @@ export async function readLivePage(cfg) {
           result = { tier: tier, auto: false }
         } else if (isAuto(found.value)) {
           // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
-          inner = found.row.querySelector('[aria-haspopup]')
+          inner = found.row.matches && found.row.matches('[aria-haspopup]') ? found.row : found.row.querySelector('[aria-haspopup]')
           if (inner) {
             fire(inner, HOVER)
             var checked = await waitFor(checkedRadio, SUBMENU_MS)
-            var m = checked ? AUTO_TIER_RE.exec(textOf(checked)) : null
+            var m = checked ? AUTO_TIER_RE.exec(radioText(checked)) : null
             var t2 = m ? parseTier(m[1]) : null
             result = t2 ? { tier: t2, auto: true } : null
           }
@@ -520,12 +544,14 @@ export async function readLivePage(cfg) {
     } catch (e) {
       result = null
     } finally {
-      // 无论如何：分发离开事件、等面板关掉（样式还在，关的过程中也看不见）、撤样式
+      // 无论如何：分发离开事件、等弹层关掉（样式还在，关的过程中也看不见）、撤样式。
+      // 等的是弹层本身，不是 Quality 行：行没认出来（新标签、值为空、面板迟到）时也不能提前撤样式，
+      // 否则 popup 随后的 captureVisibleTab 会截到可见的面板。没认出行 = 弹层可能还没弹，要连续不在 settleMs 才放行。
       try {
         if (hovered) {
           if (inner) { try { fire(inner, LEAVE) } catch (e1) {} }
           fireAll(targets, LEAVE)
-          await waitFor(function () { return !findRow() && !radios().length }, LEAVE_MS)
+          await waitGone(found ? 0 : SETTLE_MS, LEAVE_MS)
         }
       } catch (e2) {}
       try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
