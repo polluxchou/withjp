@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { assignSessions, sessionQueryWindow } from './shotSessions.ts'
-import type { LiveSpan } from './liveSessions.ts'
+import { SHOT_MATCH_TOLERANCE_MS, type LiveSpan } from './liveSessions.ts'
 
 const A = 'comp-a'
 const B = 'comp-b'
@@ -113,4 +113,56 @@ test('sessionQueryWindow：最早 − 容差 到 最晚 + 容差；没有可解�
   )
   assert.equal(sessionQueryWindow([]), null)
   assert.equal(sessionQueryWindow([{ stream_started_at: null }, { stream_started_at: 'x' }]), null)
+})
+
+// ---- 容差边界：区间 [开播 − SHOT_MATCH_TOLERANCE_MS, 下播]，两端都含 ----
+
+test('容差下沿：自报开播恰好早 TOLERANCE → 并入；再早 1 毫秒 → 另起一场', () => {
+  const spanStart = Date.parse('2026-11-01T09:04:00.000Z')
+  const atEdge = new Date(spanStart - SHOT_MATCH_TOLERANCE_MS).toISOString()
+  const justOutside = new Date(spanStart - SHOT_MATCH_TOLERANCE_MS - 1).toISOString()
+  const { shots } = assignSessions(
+    [
+      { competitor_id: A, stream_started_at: atEdge, shot_on: '2026-11-01' },
+      { competitor_id: A, stream_started_at: justOutside, shot_on: '2026-11-01' },
+    ],
+    history,
+  )
+  assert.equal(shots[0].session_key, `${A}|2026-11-01T09:04:00.000Z`)
+  assert.equal(shots[1].session_key, `${A}|${justOutside}`)
+})
+
+test('上沿：自报开播恰好等于下播 → 并入；晚 1 毫秒 → 另一场（上沿不放宽）', () => {
+  const spanEnd = Date.parse('2026-11-01T11:44:00.000Z')
+  const justAfter = new Date(spanEnd + 1).toISOString()
+  const { shots } = assignSessions(
+    [
+      { competitor_id: A, stream_started_at: '2026-11-01T11:44:00.000Z', shot_on: '2026-11-01' },
+      { competitor_id: A, stream_started_at: justAfter, shot_on: '2026-11-01' },
+    ],
+    history,
+  )
+  assert.equal(shots[0].session_key, `${A}|2026-11-01T09:04:00.000Z`)
+  assert.equal(shots[1].session_key, `${A}|${justAfter}`)
+})
+
+test('容差区间重叠的两场：first-match-wins，取 historySpans 里靠前的一条', () => {
+  // 两场相隔 5 分钟（小于容差）：10:00–10:30 与 10:35–11:00；10:28 同时落在两个区间里
+  const first = span('2026-11-01T10:35:00.000Z', '2026-11-01T11:00:00.000Z', { title: '后一场' })
+  const second = span('2026-11-01T10:00:00.000Z', '2026-11-01T10:30:00.000Z', { title: '前一场' })
+  const shot = { competitor_id: A, stream_started_at: '2026-11-01T10:28:00.000Z', shot_on: '2026-11-01' }
+  // liveSpansOf 的输出是开播降序，即「后一场」在前 → 归入后一场
+  const desc = assignSessions([shot], new Map([[A, [first, second]]]))
+  assert.equal(desc.shots[0].session_key, `${A}|2026-11-01T10:35:00.000Z`)
+  // 顺序反过来就归入前一场：规则只看传入顺序，不做「最近」之类的二次判断
+  const asc = assignSessions([shot], new Map([[A, [second, first]]]))
+  assert.equal(asc.shots[0].session_key, `${A}|2026-11-01T10:00:00.000Z`)
+})
+
+test('无自报开播时刻：approxEnd 为 false、startedAt 与 endedAt 都是 null（没有下播可推断）', () => {
+  const { sessions } = assignSessions([{ competitor_id: A, stream_started_at: null, shot_on: '2026-11-03' }], history)
+  const info = sessions[`${A}|undated|2026-11-03`]
+  assert.equal(info.approxEnd, false)
+  assert.equal(info.endedAt, null)
+  assert.equal(info.startedAt, null)
 })

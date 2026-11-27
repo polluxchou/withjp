@@ -4,7 +4,7 @@
 // 同一场的判据与 liveSessions.ts 文件头一致（那里是权威）：截图自报的开播时刻落在某条导入场次的
 // [开播 − SHOT_MATCH_TOLERANCE_MS, 下播] 内（两端都含）即属于该场——断线重连后自报的更晚开播时刻也并进来。
 // 时刻统一成 toISOString() 写法再拼键，库里读回的 +00:00 写法与导入记录的写法才能对得上。
-import { SHOT_MATCH_TOLERANCE_MS, type LiveSpan } from './liveSessions.ts'
+import { SHOT_MATCH_TOLERANCE_MS, ms, type LiveSpan } from './liveSessions.ts'
 import type { CompetitorShot } from './types.ts'
 
 export interface ShotSessionInfo {
@@ -18,12 +18,6 @@ export interface ShotSessionInfo {
   approxEnd: boolean
   likes: number | null
   title: string
-}
-
-const ms = (iso: string | null | undefined): number | null => {
-  if (!iso) return null
-  const t = Date.parse(iso)
-  return Number.isNaN(t) ? null : t
 }
 
 /**
@@ -66,9 +60,15 @@ export function assignSessions<T extends Pick<CompetitorShot, 'competitor_id' | 
     let info: ShotSessionInfo
 
     if (start === null) {
+      // 没有（或读不出）自报开播时刻：归不进任何场次，按 shot_on 日期归成「未标开播」一组。
+      // approxEnd 在这里是 false：它表示「下播是推断值」，而这组没有开播也没有下播，不存在可推断的下播
+      // （endedAt 与 startedAt 都是 null）。下游据 startedAt === null 识别这一组，不要靠 approxEnd。
       const key = `${cid}|undated|${shot.shot_on ?? 'none'}`
       info = { key, competitorId: cid, startedAt: null, endedAt: null, approxEnd: false, likes: null, title: '' }
     } else {
+      // 多条导入场次的容差区间重叠时（相邻两场间隔不足一个容差），取 historySpans 里排在前面的那条：
+      // first-match-wins。liveSpansOf 的输出是开播时刻降序，所以重叠时归入开播较晚的那场。
+      // 判据与 liveSessions.ts 的去重判据一致，两处的结果才对得上。
       const hit = (historySpans.get(cid) ?? []).find((s) => {
         const hs = ms(s.startedAt)
         const he = ms(s.endedAt)

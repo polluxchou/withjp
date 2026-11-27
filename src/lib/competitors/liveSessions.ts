@@ -57,7 +57,8 @@ export interface LiveSpanInput {
   shots: { stream_started_at: string | null; captured_at: string | null }[] | null
 }
 
-const ms = (iso: string | null | undefined): number | null => {
+/** ISO 时刻 → 毫秒；空值或读不出来为 null。shotSessions.ts 复用这一份。 */
+export const ms = (iso: string | null | undefined): number | null => {
   if (!iso) return null
   const t = Date.parse(iso)
   return Number.isNaN(t) ? null : t
