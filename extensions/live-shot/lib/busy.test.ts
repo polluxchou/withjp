@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { CAPTURE, HISTORY, createBusyGate } from './busy.js'
+import { HISTORY_READ_TIMEOUT_MS, HISTORY_UPLOAD_TIMEOUT_MS, isReadTimeout, withTimeout } from './timeout.js'
 
 test('createBusyGate：空闲时任何一件都能进', () => {
   assert.equal(createBusyGate().enter(CAPTURE), true)
@@ -83,4 +84,54 @@ test('popup.js 接线：所有截图入口（主按钮、再截一张、启动�
   const calls = POPUP.match(/\bcaptureNow\(\)/g) ?? []
   assert.equal(calls.length, 2, 'captureNow 只出现两次：函数定义 + prepare 里的唯一一次调用')
   assert.match(fnBody('prepare'), /await captureNow\(\)/)
+})
+
+// ---- 读开播记录的两个 await 都有时限：卡住时 finally 仍放得掉闸门 ----------------------------------
+
+test('时限路径：永不返回的 Promise 到点以 ReadTimeoutError 失败，try/finally 放掉 HISTORY 闸门，截图随即进得去', async () => {
+  const g = createBusyGate()
+  assert.equal(g.enter(HISTORY), true)
+  assert.equal(g.enter(CAPTURE), false, '读记录卡住期间截图被挡')
+  let fire: (() => void) | null = null
+  const fakeSet = (fn: () => void) => {
+    fire = fn
+    return 1
+  }
+  let released = false
+  const run = (async () => {
+    try {
+      await withTimeout(new Promise(() => {}), HISTORY_READ_TIMEOUT_MS, fakeSet, () => {})
+    } catch (e) {
+      assert.equal(isReadTimeout(e), true)
+    } finally {
+      g.leave(HISTORY)
+      released = true
+    }
+  })()
+  assert.equal(released, false, '没到点之前还占着')
+  fire!()
+  await run
+  assert.equal(released, true)
+  assert.equal(g.busy(), false)
+  assert.equal(g.enter(CAPTURE), true)
+})
+
+test('时限常量：读取与上传都是有限值，上传不短于读取', () => {
+  assert.ok(HISTORY_READ_TIMEOUT_MS >= 5000 && HISTORY_READ_TIMEOUT_MS <= 15_000)
+  assert.ok(HISTORY_UPLOAD_TIMEOUT_MS >= HISTORY_READ_TIMEOUT_MS && HISTORY_UPLOAD_TIMEOUT_MS <= 60_000)
+})
+
+test('popup.js 接线：读开播记录的 executeScript 与 importHistory 都套了 withTimeout，超时给 warn 行并仍走 finally', () => {
+  const m = POPUP.match(/\$\('history-btn'\)\.onclick = async \(\) => \{[\s\S]*?\n  \}\n\}/)
+  assert.ok(m, '找到读记录点击处理')
+  const h = m![0]
+  assert.match(h, /withTimeout\(\s*chrome\.scripting\.executeScript\([\s\S]*?\),\s*HISTORY_READ_TIMEOUT_MS,?\s*\)/)
+  assert.match(h, /withTimeout\(api\.importHistory\([\s\S]*?\), HISTORY_UPLOAD_TIMEOUT_MS\)/)
+  assert.equal((h.match(/chrome\.scripting\.executeScript/g) ?? []).length, 1)
+  assert.doesNotMatch(h, /await chrome\.scripting\.executeScript/, '不能留没套时限的 executeScript')
+  assert.doesNotMatch(h, /await api\.importHistory/, '不能留没套时限的 importHistory')
+  assert.match(h, /读取超时，请重试/)
+  assert.match(h, /上传超时，请重试/)
+  // 两个超时分支都是 try 里 return：finally 照常执行（放闸门 + 恢复按钮）
+  assert.match(h, /try \{[\s\S]*读取超时[\s\S]*上传超时[\s\S]*\} finally \{\s*\n\s*gate\.leave\(HISTORY\)\s*\n\s*syncHistoryBtn\(\)/)
 })

@@ -10,7 +10,7 @@ import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/histor
 import { handleFromLiveUrl } from './lib/liveUrl.js'
 import { evictionNotice, isStale, shotKey, stampTime, stashReading, stripOrder, tileTime } from './lib/stash.js'
 import { insertStash, listStash, markPartial, removeStash } from './lib/stashDb.js'
-import { READ_TIMEOUT_MS, isReadTimeout, withTimeout } from './lib/timeout.js'
+import { HISTORY_READ_TIMEOUT_MS, HISTORY_UPLOAD_TIMEOUT_MS, READ_TIMEOUT_MS, isReadTimeout, withTimeout } from './lib/timeout.js'
 import { coLiveLine, qualityLine, readingNotice, readingState, uploadOutcome } from './lib/view.js'
 
 // Vercel 函数请求体上限 4.5MB（比后台 validateImage 的 5MB 小），编码目标留余量到 4MB
@@ -554,10 +554,15 @@ async function setupHistory() {
     renderHistoryLines([{ text: '读取中…', tone: '' }])
     try {
       let read = null
+      // 页面无响应、标签页被冻结时 executeScript 可能一直不返回：到点放弃，finally 才放得掉互斥闸门
       try {
-        const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readHistoryModal })
+        const [res] = await withTimeout(
+          chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readHistoryModal }),
+          HISTORY_READ_TIMEOUT_MS,
+        )
         read = res ? res.result : null
-      } catch {
+      } catch (e) {
+        if (isReadTimeout(e)) return renderHistoryLines([{ text: '读取超时，请重试', tone: 'warn' }])
         read = null
       }
       if (!read || read.error) return renderHistoryLines([{ text: readErrorMessage(read && read.error), tone: 'warn' }])
@@ -569,8 +574,9 @@ async function setupHistory() {
       renderHistoryLines([{ text: '上传中…', tone: '' }])
       let r
       try {
-        r = await api.importHistory({ handle, text: read.text, timeZone: read.timeZone })
-      } catch {
+        r = await withTimeout(api.importHistory({ handle, text: read.text, timeZone: read.timeZone }), HISTORY_UPLOAD_TIMEOUT_MS)
+      } catch (e) {
+        if (isReadTimeout(e)) return renderHistoryLines([{ text: '上传超时，请重试', tone: 'warn' }])
         r = { status: 0, body: { data: null, error: 'network_error' } }
       }
       const out = historyOutcome(r, handle)

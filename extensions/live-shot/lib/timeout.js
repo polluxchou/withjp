@@ -5,6 +5,11 @@
 // 页内读取的上限：页内总截止约 5.5s，这里留足余量
 export const READ_TIMEOUT_MS = 8000
 
+// 读开播记录：页内读取要点头像、等弹窗出现（几秒内），留足余量；上传导入的请求可能慢一些。
+// 到点放弃 = 弹窗的 finally 能放掉截图/读记录互斥闸门，不会一直卡在「正在读开播记录」
+export const HISTORY_READ_TIMEOUT_MS = 10_000
+export const HISTORY_UPLOAD_TIMEOUT_MS = 30_000
+
 // 到点抛的专用错误：与 executeScript 自己抛的错分得开（不靠消息文字判断）
 export class ReadTimeoutError extends Error {
   constructor() {
