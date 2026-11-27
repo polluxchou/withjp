@@ -150,7 +150,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 | `quickShotService.ts` | `/api/competitors/quick-shot` 业务逻辑（依赖注入，不 import next）：鉴权、不在库 404、重试幂等、207 部分成功、今日上传数（按上传时刻的日本时间自然日） | `quick-shot-api.integration.test.ts` |
 | `quality.ts` | 清晰度解析与展示：`parseQualityTier`（只认 `original` / `高度p[帧率]`，大小写与空白规范化，其余 null）、`parseShotQuality`（档位 + 是否自动，读不出一并 null）、`compareQualityTier`（original 在前，其余按高度降序、同高度带帧率的在前）、`KNOWN_QUALITY_TIERS` 与 `qualityFilterOptions`（筛选项 = 常见档位 + 已选中但不在常见列表里的 + 未知）、`qualityDisplay`（original / 未知走 i18n，其余原样显示） | `quality.test.ts` |
 | `shotSearchQuery.ts` | 截图库检索的参数解析 `parseShotSearchQuery`、游标编解码 `encodeCursor` / `decodeCursor`、游标过滤串 `cursorFilter`（空值排后的三键全序）、`expandCompetitorIds`（主账号带上子账号） | `shotSearchQuery.test.ts` |
-| `shotSessions.ts` | `assignSessions`：给每张截图标 `session_key`，并汇总各场的开播 / 下播 / 点赞 | `shotSessions.test.ts` |
+| `shotSessions.ts` | `assignSessions`：给每张截图标 `session_key`（自报开播时刻，没有则用 `captured_at` 对导入场次），并汇总各场的开播 / 下播 / 点赞；`sessionQueryWindow`：本页要取的导入场次的时间窗口 | `shotSessions.test.ts` |
 | `shotLibraryGroups.ts` | `mergePage`：把一页页检索结果合并成按场次分组的列表（跨页同场并组、去重、汇总该场出现过的全部档位） | `shotLibraryGroups.test.ts` |
 | `shotSearchService.ts` | `/api/competitors/shots/search` 的业务逻辑（依赖注入，不 import next）：构造检索查询、取导入场次、标注场次、主播选择器候选 | `shot-search-api.integration.test.ts` |
 
@@ -190,7 +190,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 - **页大小**：`SHOT_SEARCH_PAGE_SIZE = 60`，多取 1 行判断有没有下一页；没有下一页时 `nextCursor` 为 `null`。
 - **鉴权与读取范围**：`authGuard({ allowScope: COMPETITORS_SCOPE })`，与 `/api/competitors/shots` 完全一致——受限账号（`competitors` 范围）可读，返回全部竞品的截图，不按账号做范围限制；接口只读、无写操作。
 - **响应**：`{ data: { shots, sessions, nextCursor }, error: null }`。`shots` 是截图行（与看板同一组列，含 `quality_tier` / `quality_auto`、`uploader`），每行多一个 `session_key`；`sessions` 是本页涉及场次的字典，以 `session_key` 索引，值含 `startedAt` / `endedAt` / `approxEnd` / `likes` / `title`。
-- **场次归属**（`shotSessions.ts`，判据与 `liveSessions.ts` 文件头一致）：截图自报的开播时刻 `stream_started_at` 落在某条**导入**场次（`source=history`）的 `[开播 − 10 分钟, 下播]` 内就属于该场（下沿放宽是因为直播间自报的开播时刻带秒、导入的是整分钟；断线重连后自报的更晚开播时刻也并进来）；落不进任何导入场次的，以它自己的开播时刻成一场（`approxEnd`，没有下播与点赞）；没有 `stream_started_at` 的归入「未归场次」，按 `shot_on` 分组。
+- **场次归属**（`shotSessions.ts`，判据与 `liveSessions.ts` 文件头一致）：截图自报的开播时刻 `stream_started_at` 落在某条**导入**场次（`source=history`）的 `[开播 − 10 分钟, 下播]` 内就属于该场（下沿放宽是因为直播间自报的开播时刻带秒、导入的是整分钟；断线重连后自报的更晚开播时刻也并进来）；落不进任何导入场次的，以它自己的开播时刻成一场（`approxEnd`，没有下播与点赞）。**没有（或读不出）`stream_started_at` 的图**（浏览器扩展上传的图都是这样，只有采集脚本会写自报开播时刻）：用 `captured_at` 当探针、套同一判据去对导入场次，对上就并入该场（带场次信息：时长、点赞与标题）；对不上、或 `captured_at` 也没有，就归入「未归场次」（界面「未归场次」），按 `shot_on` 分组，不按截图间隔合成场次。所以要在截图库里看到扩展截图的场次时长与点赞，需先用扩展「读开播记录」导入该主播的开播历史。有自报开播时刻的图行为不变（`captured_at` 不参与）。
 - **错误**：非法参数 `400`，响应 `{ data: null, error: 'invalid competitor' | 'invalid children' | 'invalid from' | 'invalid to' | 'from after to' | 'invalid quality' | 'too many quality values' | 'too many competitors' | 'too many accounts' | 'invalid cursor' }`；未登录 / 范围不符沿用 `authGuard` 的状态码与响应体；库错误 `500`。
 
 约定：`authGuard()` → `instanceof NextResponse` 兜 401 → service → `NextResponse.json({data,error})`。无 server action、无 `revalidatePath`；client 增删改后重取 `GET /api/competitors`。
