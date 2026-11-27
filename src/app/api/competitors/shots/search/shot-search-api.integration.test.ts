@@ -9,6 +9,7 @@ import {
 } from '../../../../../lib/competitors/shotSearchService.ts'
 import { SHOT_SEARCH_PAGE_SIZE, decodeCursor, encodeCursor } from '../../../../../lib/competitors/shotSearchQuery.ts'
 import { COMPETITORS_SCOPE, scopeAllows } from '../../../../../lib/auth/access-scope.ts'
+import { compare, evalExpr } from '../../../../../lib/competitors/postgrestOrFake.ts'
 
 // ============================================================
 // 覆盖范围：GET /api/competitors/shots/search 的服务与处理函数。
@@ -34,70 +35,6 @@ import { COMPETITORS_SCOPE, scopeAllows } from '../../../../../lib/auth/access-s
 
 type Row = Record<string, unknown>
 type Tables = Record<string, Row[]>
-
-/** 时间戳 → 微秒整数，保留 6 位小数精度（库里读回的就是微秒）。 */
-function micros(v: string): bigint {
-  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(v)
-  if (!m) throw new Error(`fake: bad timestamp ${v}`)
-  const base = BigInt(Date.parse(`${m[1]}${m[3]}`)) * BigInt(1000)
-  return base + BigInt((m[2] ?? '').padEnd(6, '0'))
-}
-
-function compare(col: string, a: unknown, b: unknown): number {
-  if (col === 'captured_at' || col === 'started_at' || col === 'ended_at') {
-    const x = micros(String(a))
-    const y = micros(String(b))
-    return x < y ? -1 : x > y ? 1 : 0
-  }
-  const x = String(a)
-  const y = String(b)
-  return x < y ? -1 : x > y ? 1 : 0
-}
-
-function splitTop(s: string): string[] {
-  const out: string[] = []
-  let depth = 0
-  let inQ = false
-  let cur = ''
-  for (const ch of s) {
-    if (ch === '"') inQ = !inQ
-    if (!inQ && ch === '(') depth++
-    if (!inQ && ch === ')') depth--
-    if (!inQ && depth === 0 && ch === ',') {
-      out.push(cur)
-      cur = ''
-    } else cur += ch
-  }
-  out.push(cur)
-  return out
-}
-
-function evalExpr(expr: string, row: Row): boolean {
-  const m = /^(and|or)\((.*)\)$/.exec(expr)
-  if (m) {
-    const parts = splitTop(m[2]).map((p) => evalExpr(p, row))
-    return m[1] === 'and' ? parts.every(Boolean) : parts.some(Boolean)
-  }
-  const [col, op, ...rest] = expr.split('.')
-  let val = rest.join('.')
-  const v = row[col]
-  if (op === 'is') {
-    assert.equal(val, 'null', `fake: unsupported is.${val}`)
-    return v === null || v === undefined
-  }
-  if (op === 'in') {
-    assert.match(val, /^\(.*\)$/, `fake: bad in list ${val}`)
-    if (v === null || v === undefined) return false
-    return splitTop(val.slice(1, -1)).includes(String(v))
-  }
-  if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1)
-  if (v === null || v === undefined) return false // SQL：与 NULL 比较不为真
-  const c = compare(col, v, val)
-  if (op === 'eq') return c === 0
-  if (op === 'lt') return c < 0
-  if (op === 'gt') return c > 0
-  throw new Error(`fake: unsupported op ${op} in ${expr}`)
-}
 
 interface OrderSpec {
   col: string

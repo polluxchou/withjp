@@ -9,6 +9,7 @@ import {
   cursorFilter,
   type ShotCursor,
 } from './shotSearchQuery.ts'
+import { compare, evalExpr } from './postgrestOrFake.ts'
 
 const P = '11111111-1111-4111-8111-111111111111'
 const C1 = '22222222-2222-4222-8222-222222222222'
@@ -121,52 +122,6 @@ interface Row {
   captured_at: string | null
 }
 
-/** 解析 PostgREST 逻辑树里一个逗号分隔的列表（顶层，括号与双引号内的逗号不切）。 */
-function splitTop(s: string): string[] {
-  const out: string[] = []
-  let depth = 0
-  let inQ = false
-  let cur = ''
-  for (const ch of s) {
-    if (ch === '"') inQ = !inQ
-    if (!inQ && ch === '(') depth++
-    if (!inQ && ch === ')') depth--
-    if (!inQ && depth === 0 && ch === ',') {
-      out.push(cur)
-      cur = ''
-    } else cur += ch
-  }
-  out.push(cur)
-  return out
-}
-
-function cmpVal(col: keyof Row, a: string, b: string): number {
-  if (col === 'captured_at') return Date.parse(a) - Date.parse(b)
-  return a < b ? -1 : a > b ? 1 : 0
-}
-
-function evalExpr(expr: string, row: Row): boolean {
-  const m = /^(and|or)\((.*)\)$/.exec(expr)
-  if (m) {
-    const parts = splitTop(m[2]).map((p) => evalExpr(p, row))
-    return m[1] === 'and' ? parts.every(Boolean) : parts.some(Boolean)
-  }
-  const [col, op, ...rest] = expr.split('.')
-  let val = rest.join('.')
-  if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1)
-  const v = row[col as keyof Row]
-  if (op === 'is') {
-    assert.equal(val, 'null', `unsupported is.${val}`)
-    return v === null
-  }
-  if (v === null) return false // SQL：与 NULL 比较不为真
-  const c = cmpVal(col as keyof Row, v, val)
-  if (op === 'eq') return c === 0
-  if (op === 'lt') return c < 0
-  if (op === 'gt') return c > 0
-  throw new Error(`unsupported op ${op} in ${expr}`)
-}
-
 const applyOr = (filter: string, rows: Row[]) => rows.filter((r) => evalExpr(`or(${filter})`, r))
 
 /** 全序：shot_on 降序、captured_at 降序（均空值排后）、id 降序。 */
@@ -177,7 +132,7 @@ function sortRows(rows: Row[]): Row[] {
     if (x === y) return 0
     if (x === null) return 1
     if (y === null) return -1
-    return -cmpVal(col, x, y)
+    return -compare(col, x, y)
   }
   return [...rows].sort((a, b) => desc('shot_on', a, b) || desc('captured_at', a, b) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
 }
