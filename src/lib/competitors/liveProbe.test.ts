@@ -946,7 +946,13 @@ test('reattach 成功后必须回写 __lw.attached', () => {
 // ---- QUALITY_FACTORY_SRC：播放器画质菜单读取 ------------------------------------
 
 type QualityResult = { tier: string; auto: boolean } | null
-const qualityFactory = new Function(`return (${QUALITY_FACTORY_SRC})`)() as (win: unknown, doc: unknown) => () => Promise<QualityResult>
+type QualityRead = { quality: QualityResult; panelStuck: boolean }
+const rawQualityFactory = new Function(`return (${QUALITY_FACTORY_SRC})`)() as (win: unknown, doc: unknown) => () => Promise<QualityRead>
+/** 只看 quality 的便捷包装（大多数用例不关心 panelStuck）；要看完整返回值用 rawQualityFactory */
+const qualityFactory = (win: unknown, doc: unknown) => {
+  const read = rawQualityFactory(win, doc)
+  return async (): Promise<QualityResult> => (await read()).quality
+}
 
 async function readQuality(opts: QualityPageOpts = {}): Promise<{ page: QualityPage; result: QualityResult }> {
   const page = makeQualityPage(opts)
@@ -971,8 +977,8 @@ test('QUALITY_FACTORY_SRC 是可解析的 JS，字符串内零 import', () => {
   assert.doesNotMatch(QUALITY_FACTORY_SRC, /\bimport\b/)
 })
 
-test('QUALITY_READ_MAX_MS 是三段等待之和，且在几秒之内', () => {
-  assert.equal(QUALITY_READ_MAX_MS, QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs)
+test('QUALITY_READ_MAX_MS 是四段等待之和（含重试离开），且在几秒之内', () => {
+  assert.equal(QUALITY_READ_MAX_MS, QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs)
   assert.ok(QUALITY_READ_MAX_MS <= 4000, '读不到时不能卡住 popup 超过几秒')
 })
 
@@ -1095,17 +1101,118 @@ test('读取期间面板一直在透明样式之下（样式先于面板注入�
   assert.match(QUALITY_HIDE_CSS, /animation:none!important/)
 })
 
-test('面板关得慢（1.4s）也等它关了再返回；超过预算则不再等、照样返回读到的值', async () => {
+test('面板关得慢（1.4s）也等它关了再返回', async () => {
   const slow = makeQualityPage({ value: '720p', closeDelay: 1400 })
-  assert.deepEqual(await qualityFactory(slow.win, slow.doc)(), { tier: '720p', auto: false })
+  assert.deepEqual(await rawQualityFactory(slow.win, slow.doc)(), { quality: { tier: '720p', auto: false }, panelStuck: false })
   assert.equal(slow.body.querySelectorAll('[role="dialog"]').length, 0, '1.4s 内会关，等到了才返回')
   assert.ok(slow.clock.now <= QUALITY_READ_MAX_MS)
-
-  const stuck = makeQualityPage({ value: '720p', closeDelay: 60_000 })
-  assert.deepEqual(await qualityFactory(stuck.win, stuck.doc)(), { tier: '720p', auto: false }, '关不掉也不能卡住，值照样返回')
-  assert.equal(stuck.head.children.filter((c) => c.tag === 'style').length, 0)
-  assert.ok(stuck.clock.now <= QUALITY_READ_MAX_MS)
+  assert.equal(slow.styles().length, 0)
 })
+
+// ---- 面板卡住：重试离开、样式留着、页内轮询稍后撤 ----------------------------------
+
+test('第一轮离开没关掉、重试那一轮关了 → 正常结果，样式立刻撤掉', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: 1 })
+  const before = page.doc.activeElement
+  const r = await rawQualityFactory(page.win, page.doc)()
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: false })
+  assert.equal(page.state.leaveRounds, 2, '重试发了第二轮离开')
+  assertClean(page, before)
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, '第一轮等满了 leaveMs 才重试')
+  // 重试那一轮：离开事件也发给 Quality 行本身，外加一次页面上的指针移动（不点击）
+  assert.ok(page.env.log.some((e) => e.target === 'menuitem' && e.type === 'mouseleave'), 'Quality 行收到离开')
+  const moves = page.env.log.filter((e) => e.target === 'body')
+  assert.deepEqual(moves.map((e) => e.type), ['pointermove', 'mousemove'])
+  for (const e of moves) assert.equal(e.init.bubbles, true)
+  assert.equal(page.clock.liveIntervals(), 0, '没留下轮询')
+  await assertNeverExposed(page)
+})
+
+test('面板一直关不掉：quality 为 null、panelStuck，返回时样式仍在（面板透明），弹层关了轮询立刻撤样式', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 7000 })
+  const before = page.doc.activeElement
+  const r = await rawQualityFactory(page.win, page.doc)()
+  const returnedAt = page.clock.now
+  assert.deepEqual(r, { quality: null, panelStuck: true })
+  assert.ok(returnedAt <= QUALITY_READ_MAX_MS, `${returnedAt}ms`)
+  assert.equal(page.state.panelOpen, true, '前置：面板还开着')
+  assert.equal(page.styles().length, 1, '样式留着，面板仍是透明的')
+  assert.equal(page.state.styleRemovedWhileOpen, false)
+  assert.equal(page.doc.activeElement, before)
+  assert.equal(page.clock.liveIntervals(), 1, '页内只留一个清理轮询')
+  await page.clock.idle()
+  assert.equal(page.state.panelOpen, false)
+  assert.equal(page.styles().length, 0, '面板关了，样式随之撤掉')
+  assert.ok(page.state.styleRemovedAt! >= 7000 && page.state.styleRemovedAt! <= 7000 + QUALITY_WAIT.cleanupPollMs, `${page.state.styleRemovedAt}ms`)
+  assert.equal(page.state.styleRemovedWhileOpen, false, '样式没在面板开着时撤')
+  assert.equal(page.clock.liveIntervals(), 0, '轮询停了')
+  const bad = page.env.log.filter((e) => FORBIDDEN.includes(e.type))
+  assert.deepEqual(bad, [])
+})
+
+test('面板永远关不掉：样式最多留 cleanupMaxMs，到点无论如何撤掉，轮询自行停止', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', stickyLeaves: Infinity })
+  const r = await rawQualityFactory(page.win, page.doc)()
+  const returnedAt = page.clock.now
+  assert.deepEqual(r, { quality: null, panelStuck: true })
+  assert.equal(page.styles().length, 1)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '到硬上限撤掉')
+  const held = page.state.styleRemovedAt! - returnedAt
+  assert.ok(held >= QUALITY_WAIT.cleanupMaxMs && held <= QUALITY_WAIT.cleanupMaxMs + QUALITY_WAIT.cleanupPollMs, `样式留了 ${held}ms`)
+  assert.equal(page.clock.liveIntervals(), 0)
+})
+
+test('两次读取重叠（第一次卡住后清理轮询还在跑、或两次同时发起）：各撤各的样式，最终都撤掉，不留轮询', async () => {
+  // 先后：第一次卡住返回，轮询在跑时第二次开始
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 9000 })
+  const read = rawQualityFactory(page.win, page.doc)
+  const a = await read()
+  assert.equal(a.panelStuck, true)
+  const b = await rawQualityFactory(page.win, page.doc)()
+  assert.equal(b.panelStuck, true)
+  assert.equal(page.styles().length, 2, '两次各留一份')
+  assert.equal(page.clock.liveIntervals(), 2)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0)
+  assert.equal(page.clock.liveIntervals(), 0)
+  assert.equal(page.state.styleRemovedWhileOpen, false, '一次读取的轮询撤样式时另一份还在，面板没露出来')
+
+  // 同时：同一个工厂返回的函数并发调两次，状态互不串
+  const p2 = makeQualityPage({ value: 'Auto', checked: 'Auto(540p)' })
+  const read2 = rawQualityFactory(p2.win, p2.doc)
+  const [x, y] = await Promise.all([read2(), read2()])
+  assert.deepEqual(x, { quality: { tier: '540p', auto: true }, panelStuck: false })
+  assert.deepEqual(y, { quality: { tier: '540p', auto: true }, panelStuck: false })
+  await assertNeverExposed(p2)
+  assert.equal(p2.clock.liveIntervals(), 0)
+})
+
+// ---- 真实截止：计时器迟到时也按真实经过的时间收手 --------------------------------
+
+test('计时器全都迟到 5 倍（卡顿页面 / 后台标签页）：读取仍在总截止前后结束，并收尾干净', async () => {
+  const slack = QUALITY_WAIT.pollMs * 5
+  for (const opts of [
+    { noPanel: true },
+    { value: 'Auto', checked: 'Auto(720p)', noSubmenu: true },
+    { value: '720p' },
+    { value: '720p', stickyLeaves: Infinity, autoCloseAt: 8000 },
+  ] as QualityPageOpts[]) {
+    const page = makeQualityPage({ ...opts, lateness: 5 })
+    const r = await rawQualityFactory(page.win, page.doc)()
+    assert.ok(page.clock.now <= QUALITY_READ_MAX_MS + slack, `${JSON.stringify(opts)}：读取用了 ${page.clock.now}ms`)
+    if (opts.stickyLeaves) {
+      assert.equal(r.panelStuck, true)
+      assert.equal(page.styles().length, 1, '卡住：样式留着')
+    } else {
+      assert.equal(r.panelStuck, false, JSON.stringify(opts))
+      assert.equal(page.styles().length, 0, '样式撤掉')
+    }
+    await assertNeverExposed(page)
+    assert.equal(page.clock.liveIntervals(), 0)
+  }
+})
+
 
 /** 读完（含页面里还挂着的计时器跑完）之后：弹层从来没有在没有样式的情况下露出来过，也没有留下。 */
 async function assertNeverExposed(page: QualityPage) {
@@ -1241,16 +1348,18 @@ test('常驻弹层读不到画质时也不拖：面板始终不出现 → 只等
   assert.ok(page.clock.now <= QUALITY_WAIT.panelMs + QUALITY_WAIT.settleMs + QUALITY_WAIT.pollMs * 2, `${page.clock.now}ms`)
 })
 
-test('有常驻弹层，但我们打开的面板关不掉 → 仍然等到上界才放弃，值照样返回', async () => {
-  const page = makeQualityPage({ value: '720p', closeDelay: 60_000 })
+test('有常驻弹层，但我们打开的面板关不掉 → 等满两轮离开才放弃，按卡住处理（样式留着）', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 5000 })
   addPersistentPopover(page)
-  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: false })
-  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `新开的弹层一直不关，必须等满 leaveMs（实际 ${page.clock.now}ms）`)
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: true })
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs, `新开的弹层一直不关，必须等满两轮（实际 ${page.clock.now}ms）`)
   assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
-  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0)
+  assert.equal(page.styles().length, 1)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '我们的面板关了就撤，常驻弹层不拦着')
 })
 
-test('读取期间新冒出来的无关弹层一直不走：等到上界（只认读取前就有的）', async () => {
+test('读取期间新冒出来的无关弹层一直不走：等满两轮、按卡住处理（只认读取前就有的）', async () => {
   const page = makeQualityPage({ value: '360p' })
   const real = page.doc.querySelectorAll
   // 面板被我们悬停出来的同时，页面又弹了一个别的、一直不关的弹层
@@ -1262,10 +1371,13 @@ test('读取期间新冒出来的无关弹层一直不走：等到上界（只�
     }
     return real(s)
   }
-  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: true }, '新冒出来的弹层分不出是不是我们的，按卡住处理')
   assert.ok(added)
   assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
   assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '最迟到硬上限撤掉')
+  assert.equal(page.clock.liveIntervals(), 0)
 })
 
 test('读取之前面板就已经开着（原本就有）：它正是我们读到的那个，关闭时仍要等它关掉', async () => {

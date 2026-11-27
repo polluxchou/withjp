@@ -61,6 +61,13 @@ export function coLiveLine(status, coLive) {
 // 与后台 parseQualityTier / DB check 同一个形状。非字符串（含 'toString' 这类原型键）一律当没读到。
 const QUALITY_TIER_RE = /^(?:original|\d{3,4}p(?:\d{2,3})?)$/
 
+// 读清晰度时播放器设置面板两轮离开都没收起（页内读数的 panelStuck）：面板仍被透明样式压着、照常截图，
+// 但提醒人看一眼缩略图里有没有面板。只认 true，别的值一律不提示
+export function readingNotice(reading) {
+  if (!reading || reading.panelStuck !== true) return ''
+  return '⚠ 读清晰度时播放器设置面板没有及时收起（已保持透明），请看一眼缩略图里有没有面板'
+}
+
 export function qualityLine(quality) {
   const raw = quality && typeof quality === 'object' ? quality.tier : null
   const tier = typeof raw === 'string' ? raw.trim().toLowerCase() : ''

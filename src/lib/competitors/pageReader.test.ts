@@ -369,6 +369,30 @@ test('读取顺序：探针（viewer 样本）抛错时，画质已经读完、�
   assert.equal(quality!.body.querySelectorAll('[role="dialog"]').length, 0, '面板已关')
 })
 
+test('quality：面板卡住（两轮离开都关不掉）→ quality null、panelStuck true，样式留着（面板仍透明），其它字段照常', async () => {
+  const { win, doc, quality } = makePage(undefined, { value: '720p', stickyLeaves: Infinity, autoCloseAt: 6000 })
+  const r = await reader(win, doc, extensionProbeConfig())
+  assert.equal(r.quality, null)
+  assert.equal(r.panelStuck, true)
+  assert.equal(r.viewer, '99')
+  assert.equal(r.clip.ready, true)
+  assert.equal(quality!.styles().length, 1, '返回时样式还在：popup 随后截图，面板是透明的')
+  assert.ok(quality!.clock.now <= QUALITY_READ_MAX_MS)
+  await quality!.clock.idle()
+  assert.equal(quality!.styles().length, 0, '面板关了之后页内轮询撤掉样式')
+  assert.equal(quality!.state.styleRemovedWhileOpen, false)
+  assert.equal(win.__lw, undefined, 'window 上不留东西')
+})
+
+test('quality：正常读取 panelStuck 是 false；没有齿轮也是 false', async () => {
+  for (const opts of [{ value: '360p' }, { noGear: true }, { noPanel: true }] as QualityPageOpts[]) {
+    const { win, doc } = makePage(undefined, opts)
+    assert.equal((await reader(win, doc, extensionProbeConfig())).panelStuck, false, JSON.stringify(opts))
+  }
+  const bare = makePage()
+  assert.equal((await reader(bare.win, bare.doc, extensionProbeConfig())).panelStuck, false)
+})
+
 test('quality：读不到时的总耗时有上界（popup 不会被卡住）', async () => {
   const { win, doc, quality } = makePage(undefined, { noPanel: true })
   await reader(win, doc, extensionProbeConfig())

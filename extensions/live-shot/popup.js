@@ -9,7 +9,7 @@ import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/histor
 import { handleFromLiveUrl } from './lib/liveUrl.js'
 import { evictionNotice, isStale, shotKey, stampTime, stashReading, stripOrder, tileTime } from './lib/stash.js'
 import { insertStash, listStash, markPartial, removeStash } from './lib/stashDb.js'
-import { coLiveLine, qualityLine, readingState, uploadOutcome } from './lib/view.js'
+import { coLiveLine, qualityLine, readingNotice, readingState, uploadOutcome } from './lib/view.js'
 
 // Vercel 函数请求体上限 4.5MB（比后台 validateImage 的 5MB 小），编码目标留余量到 4MB
 const MAX_BYTES = 4 * 1024 * 1024
@@ -298,7 +298,8 @@ async function captureNow() {
     notice = '本地暂存失败，这张只能现在上传'
   }
   current = { item, state: 'ready', name: '', message: '' }
-  showNotice(notice)
+  // 面板卡住的提示排在最前：照常截了，但要人看一眼缩略图
+  showNotice([readingNotice(reading), notice].filter(Boolean).join('；'))
   await refreshStash()
   renderCurrent()
 }

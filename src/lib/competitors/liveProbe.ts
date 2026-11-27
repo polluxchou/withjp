@@ -537,8 +537,9 @@ export function clipSource(): string {
 }
 
 /**
- * 画质读取的等待预算（毫秒）。读不到时整个读取的总时长上界 = QUALITY_READ_MAX_MS，
- * popup 不会因为它被卡住超过这个数。轮询用迭代次数计时（不依赖 Date.now），测试用假 setTimeout 就能验。
+ * 画质读取的等待预算（毫秒）。每一段等待都按**真实经过的时间**计（页面里的 performance.now()，
+ * 没有就用 Date.now()），而且整次读取另有一个总截止时刻 = 开始读取 + QUALITY_READ_MAX_MS，所有等待都不越过它：
+ * 页面卡顿、后台标签页被节流、计时器迟到时，读取照样在截止时刻前后结束（最多迟一个迟到的轮询）。
  */
 export const QUALITY_WAIT = {
   /** 轮询间隔 */
@@ -549,11 +550,18 @@ export const QUALITY_WAIT = {
   submenuMs: 1000,
   /** 分发离开事件后，等面板与子菜单自己关闭 */
   leaveMs: 1500,
+  /** 第一次没等到关闭：再发一轮离开事件（加一次页面左上角的指针移动），再等这么久 */
+  retryLeaveMs: 500,
   /** 没认出 Quality 行时（面板可能还没弹、或弹出来了认不出），弹层要连续不在这么久才算真的没有，期间样式不撤。含在 leaveMs 内 */
   settleMs: 300,
+  /** 两轮离开都没关掉（面板卡住）：隐藏样式留着，由页面里的轮询每这么久查一次，弹层一消失就撤 */
+  cleanupPollMs: 200,
+  /** 卡住时样式最多留这么久（从读取返回算起），到点不论弹层在不在都撤掉，轮询自行停止 */
+  cleanupMaxMs: 10_000,
 } as const
 
-export const QUALITY_READ_MAX_MS = QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs
+/** 整次读取的总截止（从开始读取算起）：四段等待之和。读不到、卡住时 popup 最多被它拖这么久。 */
+export const QUALITY_READ_MAX_MS = QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs
 
 /** 设置面板与子菜单的弹层选择器（floating-ui 弹层，类名含 tux-popover）。 */
 export const QUALITY_POPOVER_SELECTOR = '[role="dialog"][class*="tux-popover"]'
@@ -563,20 +571,27 @@ export const QUALITY_HIDE_CSS = QUALITY_POPOVER_SELECTOR + '{opacity:0!important
 
 /**
  * 页内画质读取的工厂函数源码：`function (win, doc)` 返回 **async** 读取函数，
- * 读取函数返回 `{ tier, auto } | null`。规格见 docs/superpowers/specs/2026-11-26-quality-recon.md「读取算法」。
+ * 读取函数返回 `{ quality: { tier, auto } | null, panelStuck: boolean }`。规格见 docs/superpowers/specs/2026-11-26-quality-recon.md「读取算法」。
  *
- * 只发悬停/离开事件：不点击任何菜单项、不点齿轮、不调用 focus、不碰 video。
- * 事件不传 view（隔离世界的 window 与页面世界不是同一个对象）。
+ * 只发悬停/离开/移动事件：不点击任何菜单项、不点齿轮、不调用 focus、不碰 video。
+ * 事件不传 view：两个世界包的是同一个 window，但隔离世界里拿到的是另一层包装，
+ * 把它塞进页面世界的事件里会怎样没验证过，省掉最稳。
  * 档位判据与 quality.ts 的 parseQualityTier 同一规则，在这里内联（字符串内零 import）。
- * 任何一步失败（找不到齿轮、面板/子菜单没出现、括号里没档位、抛错）都是 null。
+ * 任何一步失败（找不到齿轮、面板/子菜单没出现、括号里没档位、抛错）都是 quality: null。
+ * 每次调用的状态（读取前已有的弹层、截止时刻、样式节点）都在这一次调用的闭包里，两次读取重叠也互不影响；
+ * 不在 window 上挂任何东西，唯一可能留下的是面板卡住时那一个会自行到期的清理轮询。
  */
 export const QUALITY_FACTORY_SRC = `function (win, doc) {
   var POLL_MS = ${QUALITY_WAIT.pollMs}
   var PANEL_MS = ${QUALITY_WAIT.panelMs}
   var SUBMENU_MS = ${QUALITY_WAIT.submenuMs}
   var LEAVE_MS = ${QUALITY_WAIT.leaveMs}
-  var HIDE_CSS = ${JSON.stringify(QUALITY_HIDE_CSS)}
+  var RETRY_LEAVE_MS = ${QUALITY_WAIT.retryLeaveMs}
   var SETTLE_MS = ${QUALITY_WAIT.settleMs}
+  var CLEANUP_POLL_MS = ${QUALITY_WAIT.cleanupPollMs}
+  var CLEANUP_MAX_MS = ${QUALITY_WAIT.cleanupMaxMs}
+  var READ_MAX_MS = ${QUALITY_READ_MAX_MS}
+  var HIDE_CSS = ${JSON.stringify(QUALITY_HIDE_CSS)}
   var POPOVER_SEL = ${JSON.stringify(QUALITY_POPOVER_SELECTOR)}
   // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
   var TIER_RE = /^(?:original|(\\d{3,4})p(\\d{2,3})?)$/
@@ -586,6 +601,8 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
   var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\\s*[（(]\\s*([^）)]*?)\\s*[）)]$/i
   var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
   var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
+  // 重试离开时在页面左上角 (0,0) 发一次指针移动：floating-ui 这类弹层在 document 上听 mousemove 判断指针是否已离开
+  var MOVE_AWAY = [['pointermove', true], ['mousemove', true]]
 
   function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
   function parseTier(raw) {
@@ -593,104 +610,142 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
     return TIER_RE.test(v) ? v : null
   }
   function isAuto(raw) { return AUTO_RE.test(String(raw || '').trim()) }
-  function sleep(ms) { return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
-  // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次，最多 maxMs
-  async function waitFor(fn, maxMs) {
-    var v = fn()
-    if (v) return v
-    for (var t = 0; t < maxMs; t += POLL_MS) {
-      await sleep(POLL_MS)
-      v = fn()
-      if (v) return v
-    }
-    return null
-  }
-  // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
-  function fire(target, seq) {
-    for (var i = 0; i < seq.length; i++) {
-      var name = seq[i][0], bubbles = seq[i][1]
-      var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
-      target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
-    }
-  }
-  // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
-  function fireAll(targets, seq) {
-    for (var i = 0; i < targets.length; i++) { try { fire(targets[i], seq) } catch (e) {} }
-  }
-  // Quality 行：menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
-  function findRow() {
-    var rows = doc.querySelectorAll('[role="menuitem"]') || []
-    for (var i = 0; i < rows.length; i++) {
-      var valueNode = rows[i].querySelector('.text-UIText3')
-      if (!valueNode) continue
-      var value = textOf(valueNode)
-      if (!value) continue
-      var label = textOf(rows[i]).replace(value, '')
-      if (LABEL_RE.test(label) || parseTier(value) || isAuto(value)) return { row: rows[i], value: value }
-    }
-    return null
-  }
-  function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
   function snapshot(list) { return Array.prototype.slice.call(list || []) }
-  // 悬停之前就已经在页面上的弹层 / 单选项（别的功能的、常驻的）：只在本地数组里记着，不改页面 DOM、不打标记。
-  // 等关闭时忽略它们，免得一个无关的常驻弹层让每次读取都等满 LEAVE_MS。
-  // 已知局限：隐藏样式 HIDE_CSS 的选择器分不出哪个是我们打开的、哪个是原本就有的（不碰 DOM 就分不了），
-  // 所以读取期间那个无关的常驻弹层也会被一并透明化；撤样式后立刻恢复，不留痕迹。
-  var preExisting = []
-  var preRadios = []
-  // 弹层（设置面板或子菜单）与单选项都不在了；读取之前就有的不算
-  function popoversGone() {
-    var ps = snapshot(doc.querySelectorAll(POPOVER_SEL))
-    for (var i = 0; i < ps.length; i++) { if (preExisting.indexOf(ps[i]) < 0) return false }
-    var rs = radios()
-    for (var j = 0; j < rs.length; j++) { if (preRadios.indexOf(rs[j]) < 0) return false }
-    return true
-  }
-  // 原本就开着的弹层若正是我们读到的那个（行或勾选项就在里面），说明它是被我们的悬停撑着的，
-  // 关闭时必须等它，不能当成无关的常驻弹层
-  function claimOwn(node) {
-    var p = node && node.closest ? node.closest(POPOVER_SEL) : null
-    var k = p ? preExisting.indexOf(p) : -1
-    if (k >= 0) preExisting.splice(k, 1)
-    var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
-    if (r >= 0) preRadios.splice(r, 1)
-  }
-  // 弹层要连续不在 settleMs 才返回（settleMs=0 = 一不在就返回）；最多等 maxMs。轮询次数计时，与 waitFor 同一上界
-  async function waitGone(settleMs, maxMs) {
-    var calm = 0
-    for (var t = 0; ; t += POLL_MS) {
-      if (popoversGone()) {
-        if (calm >= settleMs) return true
-        calm += POLL_MS
-      } else {
-        calm = 0
-      }
-      if (t + POLL_MS > maxMs) return false
-      await sleep(POLL_MS)
-    }
-  }
-  function radioText(r) {
-    var sp = r.querySelector ? r.querySelector('span.flex.justify-between') : null
-    return textOf(sp) || textOf(r)
-  }
-  function checkedRadio() {
-    var rs = radios()
-    for (var i = 0; i < rs.length; i++) {
-      if (rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true') return rs[i]
-    }
-    return null
-  }
+
+  // 真实时钟：performance.now()，没有就 Date.now()；两样都没有才退回「累计请求的等待时长」
+  var clockFn = null
+  try {
+    if (win.performance && typeof win.performance.now === 'function') clockFn = function () { return win.performance.now() }
+    else if (win.Date && typeof win.Date.now === 'function') clockFn = function () { return win.Date.now() }
+  } catch (e) { clockFn = null }
 
   return async function readQuality() {
+    var virt = 0
+    function now() { return clockFn ? clockFn() : virt }
+    function sleep(ms) { virt += ms; return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
+    var deadline = now() + READ_MAX_MS
+    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或总截止就停（按真实经过的时间）
+    async function waitFor(fn, maxMs) {
+      var end = Math.min(now() + maxMs, deadline)
+      var v = fn()
+      if (v) return v
+      while (now() < end) {
+        await sleep(Math.max(1, Math.min(POLL_MS, end - now())))
+        v = fn()
+        if (v) return v
+      }
+      return null
+    }
+    // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
+    function fire(target, seq) {
+      for (var i = 0; i < seq.length; i++) {
+        var name = seq[i][0], bubbles = seq[i][1]
+        var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
+        target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
+      }
+    }
+    // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
+    function fireAll(targets, seq) {
+      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq) } catch (e) {} } }
+    }
+    // Quality 行：menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
+    function findRow() {
+      var rows = doc.querySelectorAll('[role="menuitem"]') || []
+      for (var i = 0; i < rows.length; i++) {
+        var valueNode = rows[i].querySelector('.text-UIText3')
+        if (!valueNode) continue
+        var value = textOf(valueNode)
+        if (!value) continue
+        var label = textOf(rows[i]).replace(value, '')
+        if (LABEL_RE.test(label) || parseTier(value) || isAuto(value)) return { row: rows[i], value: value }
+      }
+      return null
+    }
+    function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
+    // 悬停之前就已经在页面上的弹层 / 单选项（别的功能的、常驻的）：只在本地数组里记着，不改页面 DOM、不打标记。
+    // 等关闭时忽略它们，免得一个无关的常驻弹层让每次读取都等满 LEAVE_MS。
+    // 已知局限：隐藏样式 HIDE_CSS 的选择器分不出哪个是我们打开的、哪个是原本就有的（不碰 DOM 就分不了），
+    // 所以读取期间那个无关的常驻弹层也会被一并透明化；撤样式后立刻恢复，不留痕迹。
+    var preExisting = []
+    var preRadios = []
+    // 弹层（设置面板或子菜单）与单选项都不在了；读取之前就有的不算
+    function popoversGone() {
+      var ps = snapshot(doc.querySelectorAll(POPOVER_SEL))
+      for (var i = 0; i < ps.length; i++) { if (preExisting.indexOf(ps[i]) < 0) return false }
+      var rs = radios()
+      for (var j = 0; j < rs.length; j++) { if (preRadios.indexOf(rs[j]) < 0) return false }
+      return true
+    }
+    // 原本就开着的弹层若正是我们读到的那个（行或勾选项就在里面），说明它是被我们的悬停撑着的，
+    // 关闭时必须等它，不能当成无关的常驻弹层
+    function claimOwn(node) {
+      var p = node && node.closest ? node.closest(POPOVER_SEL) : null
+      var k = p ? preExisting.indexOf(p) : -1
+      if (k >= 0) preExisting.splice(k, 1)
+      var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
+      if (r >= 0) preRadios.splice(r, 1)
+    }
+    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs、不越过总截止。
+    // 到点时弹层已经不在（只是还没连续够 settleMs）也算关了：没有可见的东西要藏
+    async function waitGone(settleMs, maxMs) {
+      var end = Math.min(now() + maxMs, deadline)
+      var calmSince = null
+      for (;;) {
+        if (popoversGone()) {
+          if (calmSince === null) calmSince = now()
+          if (now() - calmSince >= settleMs) return true
+        } else {
+          calmSince = null
+        }
+        if (now() >= end) return calmSince !== null
+        await sleep(Math.max(1, Math.min(POLL_MS, end - now())))
+      }
+    }
+    // 面板卡住：样式留在页面上，由这一个轮询负责撤——弹层一消失就撤，最多 CLEANUP_MAX_MS 后无论如何都撤并停掉自己。
+    // 只认这一次读取自己的样式节点与「读取前已有的弹层」，重叠的另一次读取有它自己的一份
+    function deferCleanup(st) {
+      var started = now()
+      var ticks = 0
+      var id = null
+      var finished = false
+      function finish() {
+        if (finished) return
+        finished = true
+        try { if (id !== null && id !== undefined) win.clearInterval(id) } catch (e) {}
+        try { if (st.parentNode) st.parentNode.removeChild(st) } catch (e) {}
+      }
+      function tick() {
+        ticks++
+        var gone = true
+        try { gone = popoversGone() } catch (e) { gone = true }
+        if (gone || ticks * CLEANUP_POLL_MS >= CLEANUP_MAX_MS || (clockFn && now() - started >= CLEANUP_MAX_MS)) finish()
+      }
+      try { id = win.setInterval(tick, CLEANUP_POLL_MS) } catch (e) { id = null }
+      if (id === null || id === undefined) finish()
+    }
+    function radioText(r) {
+      var sp = r.querySelector ? r.querySelector('span.flex.justify-between') : null
+      return textOf(sp) || textOf(r)
+    }
+    function checkedRadio() {
+      var rs = radios()
+      for (var i = 0; i < rs.length; i++) {
+        if (rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true') return rs[i]
+      }
+      return null
+    }
+
     // 没有齿轮就什么都不碰：连样式都不注入
     var gear = doc.querySelector('[data-e2e="control-setting"]') || doc.querySelector('[data-e2e="player-settings"]')
-    if (!gear) return null
+    if (!gear) return { quality: null, panelStuck: false }
     var targets = [gear]
     var anc = gear.closest ? gear.closest('[data-e2e="player-settings"]') : null
     if (anc && anc !== gear) targets.push(anc)
     var style = null
     var inner = null
+    var found = null
     var hovered = false
+    var stuck = false
     var result = null
     try {
       style = doc.createElement('style')
@@ -700,7 +755,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       // 悬停之前先记下已有的弹层（只存引用，不碰页面）
       try { preExisting = snapshot(doc.querySelectorAll(POPOVER_SEL)); preRadios = snapshot(radios()) } catch (e0) { preExisting = []; preRadios = [] }
       fireAll(targets, HOVER)
-      var found = await waitFor(findRow, PANEL_MS)
+      found = await waitFor(findRow, PANEL_MS)
       if (found) {
         claimOwn(found.row)
         var tier = parseTier(found.value)
@@ -710,7 +765,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
           // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
           inner = found.row.matches && found.row.matches('[aria-haspopup]') ? found.row : found.row.querySelector('[aria-haspopup]')
           if (inner) {
-            fire(inner, HOVER)
+            fireAll([inner], HOVER)
             var checked = await waitFor(checkedRadio, SUBMENU_MS)
             claimOwn(checked)
             var m = checked ? AUTO_TIER_RE.exec(radioText(checked)) : null
@@ -725,15 +780,29 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       // 无论如何：分发离开事件、等弹层关掉（样式还在，关的过程中也看不见）、撤样式。
       // 等的是弹层本身，不是 Quality 行：行没认出来（新标签、值为空、面板迟到）时也不能提前撤样式，
       // 否则 popup 随后的 captureVisibleTab 会截到可见的面板。没认出行 = 弹层可能还没弹，要连续不在 settleMs 才放行。
+      // 第一轮没等到：再发一轮离开（这回也发给 Quality 行本身，外加一次页面左上角的指针移动——不点击），再等一小段。
+      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；quality 记 null，panelStuck 报给 popup。
       try {
         if (hovered) {
-          if (inner) { try { fire(inner, LEAVE) } catch (e1) {} }
+          var settle = found ? 0 : SETTLE_MS
+          fireAll([inner], LEAVE)
           fireAll(targets, LEAVE)
-          await waitGone(found ? 0 : SETTLE_MS, LEAVE_MS)
+          var gone = await waitGone(settle, LEAVE_MS)
+          if (!gone) {
+            fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
+            fireAll(targets, LEAVE)
+            fireAll([doc.body || doc.documentElement], MOVE_AWAY)
+            gone = await waitGone(settle, RETRY_LEAVE_MS)
+          }
+          if (!gone) stuck = true
         }
       } catch (e2) {}
-      try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
+      if (stuck && style && style.parentNode) {
+        deferCleanup(style)
+      } else {
+        try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
+      }
     }
-    return result
+    return { quality: stuck ? null : result, panelStuck: stuck }
   }
 }`

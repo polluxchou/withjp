@@ -3,7 +3,7 @@
 // 不是测试文件（不含 test()），liveProbe.test.ts 与 pageReader.test.ts 共用。
 import { QUALITY_HIDE_CSS } from './liveProbe.ts'
 
-export type EventInit = { bubbles?: boolean; cancelable?: boolean; composed?: boolean; view?: unknown }
+export type EventInit = { bubbles?: boolean; cancelable?: boolean; composed?: boolean; view?: unknown; pointerType?: string; button?: number; clientX?: number; clientY?: number }
 
 export class FakeEvent {
   type: string
@@ -16,6 +16,8 @@ export class FakeEvent {
 }
 
 export type LogEntry = { type: string; target: string; init: EventInit }
+/** cspBlocksStyle：页面 CSP 拦了内联样式，<style> 插进去了但 sheet 是 null */
+export type FakeEnv = { log: LogEntry[]; active: FakeEl | null; cspBlocksStyle?: boolean }
 
 /** 一个带父子关系的最小元素：只实现读取函数用到的 querySelector(All) / closest / getAttribute / dispatchEvent。 */
 export class FakeEl {
@@ -26,9 +28,11 @@ export class FakeEl {
   parent: FakeEl | null = null
   handlers: Record<string, ((ev: FakeEvent) => void)[]> = {}
   textContentOverride: string | null = null
-  private env: { log: LogEntry[]; active: FakeEl | null }
+  /** 设了就有 getBoundingClientRect（事件坐标取它的中心） */
+  rect: { left: number; top: number; width: number; height: number } | null = null
+  private env: FakeEnv
 
-  constructor(env: { log: LogEntry[]; active: FakeEl | null }, tag: string, attrs: Record<string, string> = {}, text = '') {
+  constructor(env: FakeEnv, tag: string, attrs: Record<string, string> = {}, text = '') {
     this.env = env
     this.tag = tag
     this.attrs = attrs
@@ -65,6 +69,21 @@ export class FakeEl {
   }
   get parentNode(): FakeEl | null {
     return this.parent
+  }
+  /** <style> 挂进文档后才有 sheet；CSP 拦了内联样式时一直是 null */
+  get sheet(): object | null {
+    if (this.tag !== 'style' || this.env.cspBlocksStyle) return null
+    let n: FakeEl | null = this
+    while (n.parent) n = n.parent
+    return n.tag === 'html' ? {} : null
+  }
+  contains(k: FakeEl | null): boolean {
+    for (let n = k; n; n = n.parent) if (n === this) return true
+    return false
+  }
+  get getBoundingClientRect(): (() => { left: number; top: number; width: number; height: number; x: number; y: number }) | undefined {
+    const r = this.rect
+    return r ? () => ({ ...r, x: r.left, y: r.top }) : undefined
   }
   removeChild(k: FakeEl): void {
     k.remove()
@@ -134,8 +153,11 @@ export class FakeEl {
   }
 }
 
-/** 虚拟时钟：setTimeout 不真等，按到期时间顺序在 setImmediate 里依次触发；now 就是「读取花了多久」。 */
-export function makeClock() {
+/**
+ * 虚拟时钟：setTimeout 不真等，按到期时间顺序在 setImmediate 里依次触发；now 就是「读取花了多久」。
+ * lateness > 1：每个计时器都比要求的晚这么多倍才触发（卡顿的页面、被节流的后台标签页）。
+ */
+export function makeClock(lateness = 1) {
   const timers: { at: number; seq: number; fn: () => void }[] = []
   let seq = 0
   let pumping = false
@@ -143,12 +165,37 @@ export function makeClock() {
   const clock = {
     now: 0,
     setTimeout(fn: () => void, ms: number): number {
-      timers.push({ at: clock.now + ms, seq: seq++, fn })
+      const id = seq++
+      timers.push({ at: clock.now + Math.max(0, ms) * lateness, seq: id, fn })
       if (!pumping) {
         pumping = true
         setImmediate(pump)
       }
-      return seq
+      return id
+    },
+    clearTimeout(id: number): void {
+      const k = timers.findIndex((t) => t.seq === id)
+      if (k >= 0) timers.splice(k, 1)
+    },
+    /** 页面上挂着的周期计时器（只增不减的编号 → 是否还在跑） */
+    intervals: new Map<number, boolean>(),
+    setInterval(fn: () => void, ms: number): number {
+      const id = seq++
+      clock.intervals.set(id, true)
+      const again = () => {
+        if (!clock.intervals.get(id)) return
+        fn()
+        if (clock.intervals.get(id)) clock.setTimeout(again, ms)
+      }
+      clock.setTimeout(again, ms)
+      return id
+    },
+    clearInterval(id: number): void {
+      if (clock.intervals.has(id)) clock.intervals.set(id, false)
+    },
+    /** 还在跑的周期计时器个数 */
+    liveIntervals(): number {
+      return [...clock.intervals.values()].filter(Boolean).length
     },
     /** 等所有挂着的计时器（包括页面模拟里还没触发的）都跑完。 */
     idle(): Promise<void> {
@@ -189,6 +236,16 @@ export type QualityPageOpts = {
   panelDelay?: number
   submenuDelay?: number
   closeDelay?: number
+  /** 前这么多轮离开事件面板不理（每轮以发给 player-settings 的 mouseleave 计）；Infinity = 离开事件永远关不掉它 */
+  stickyLeaves?: number
+  /** 面板到这个虚拟时刻自己关掉（与离开事件无关） */
+  autoCloseAt?: number
+  /** 计时器迟到倍数，见 makeClock */
+  lateness?: number
+  /** 页面 CSP 拦了内联样式 */
+  cspBlocksStyle?: boolean
+  /** 在主播放器之前（DOM 顺序）再放一个齿轮（PK / 连麦布局），它悬停了也不出面板 */
+  secondGear?: boolean
 }
 
 const RADIOS = ['Auto', 'Original', '1080p60', '720p60', '720p', '540p', '360p']
@@ -196,26 +253,33 @@ const HOVER_IN = ['mouseover', 'mouseenter', 'pointerover', 'pointerenter']
 const HOVER_OUT = ['mouseout', 'mouseleave', 'pointerout', 'pointerleave']
 
 export function makeQualityPage(opts: QualityPageOpts = {}) {
-  const env: { log: LogEntry[]; active: FakeEl | null } = { log: [], active: null }
-  const clock = makeClock()
+  const env: FakeEnv = { log: [], active: null, cspBlocksStyle: !!opts.cspBlocksStyle }
+  const clock = makeClock(opts.lateness ?? 1)
   const el = (tag: string, attrs: Record<string, string> = {}, text = '') => new FakeEl(env, tag, attrs, text)
   const body = el('body')
   const head = el('head')
   const html = el('html').add(head, body)
   env.active = body
 
-  const state = { panelOpen: false, submenuOpen: false, hoverCount: 0, visibleWithoutStyle: false, styleRemovedWhileOpen: false }
-  const hideStyleOn = () => head.children.some((c) => c.tag === 'style' && c.textContent === QUALITY_HIDE_CSS)
+  const state = { panelOpen: false, submenuOpen: false, hoverCount: 0, leaveRounds: 0, visibleWithoutStyle: false, styleRemovedWhileOpen: false, styleRemovedAt: null as number | null }
+  const hideStyleOn = () => head.children.some((c) => c.tag === 'style' && c.textContent === QUALITY_HIDE_CSS && !!c.sheet)
 
-  // 样式在弹层还开着时被撤掉 = 弹层会可见地露出来
+  // 弹层还开着时最后一份隐藏样式被撤掉 = 弹层会可见地露出来（还剩另一份时不算）
   head.removeChild = (k: FakeEl) => {
-    if (k.tag === 'style' && (state.panelOpen || state.submenuOpen)) state.styleRemovedWhileOpen = true
     k.remove()
+    if (k.tag === 'style') state.styleRemovedAt = clock.now
+    if (k.tag === 'style' && (state.panelOpen || state.submenuOpen) && !hideStyleOn()) state.styleRemovedWhileOpen = true
   }
 
   const gear = el('div', { 'data-e2e': 'control-setting' })
+  gear.rect = { left: 860, top: 820, width: 24, height: 24 }
   const player = el('div', { 'data-e2e': 'player-settings', role: 'button' }).add(gear)
-  const video = el('div', { 'data-e2e': 'video-host' }).add(player)
+  const videoEl = el('video')
+  const video = el('div', { 'data-e2e': 'video-host' }).add(videoEl, player)
+  // PK / 连麦布局：DOM 顺序在前的另一块播放器区域也有一个齿轮，悬停它不出我们要的面板
+  const otherGear = el('div', { 'data-e2e': 'control-setting', id: 'other' })
+  const otherPlayer = el('div', { 'data-e2e': 'player-settings', role: 'button', id: 'other' }).add(otherGear)
+  if (opts.secondGear) body.add(el('div', { 'data-e2e': 'co-host' }).add(otherPlayer))
   if (!opts.noGear) body.add(video)
 
   const value = opts.value ?? '360p'
@@ -269,19 +333,24 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
       state.panelOpen = true
     }, opts.panelDelay ?? 230)
   })
-  player.on(HOVER_OUT, () => {
-    clock.setTimeout(() => {
-      dialog?.remove()
-      radiosBox?.remove()
-      dialog = null
-      radiosBox = null
-      state.panelOpen = false
-      state.submenuOpen = false
-    }, opts.closeDelay ?? 300)
+  function closePanel() {
+    dialog?.remove()
+    radiosBox?.remove()
+    dialog = null
+    radiosBox = null
+    state.panelOpen = false
+    state.submenuOpen = false
+  }
+  player.on(HOVER_OUT, (ev) => {
+    if (ev.type === 'mouseleave' && ev.target === player) state.leaveRounds++
+    if (state.leaveRounds <= (opts.stickyLeaves ?? 0)) return
+    clock.setTimeout(closePanel, opts.closeDelay ?? 300)
   })
+  if (opts.autoCloseAt !== undefined) clock.setTimeout(closePanel, opts.autoCloseAt / (opts.lateness ?? 1))
 
   const doc = {
     head,
+    body,
     documentElement: html,
     get activeElement() { return env.active },
     createElement: (tag: string) => el(tag),
@@ -291,9 +360,13 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
   const win = {
     PointerEvent: FakeEvent,
     MouseEvent: FakeEvent,
+    performance: { now: () => clock.now },
     setTimeout: (fn: () => void, ms: number) => clock.setTimeout(fn, ms),
+    setInterval: (fn: () => void, ms: number) => clock.setInterval(fn, ms),
+    clearInterval: (id: number) => clock.clearInterval(id),
   }
-  return { doc, win, env, clock, state, body, head, gear, player, get dialog() { return dialog }, get radiosBox() { return radiosBox } }
+  const styles = () => head.children.filter((c) => c.tag === 'style')
+  return { doc, win, env, clock, state, body, head, gear, player, otherGear, videoEl, styles, get dialog() { return dialog }, get radiosBox() { return radiosBox } }
 }
 
 export type QualityPage = ReturnType<typeof makeQualityPage>
