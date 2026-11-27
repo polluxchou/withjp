@@ -89,7 +89,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 | `20261009212901_competitor_quick_shot.sql` | 浏览器扩展一键上传：`competitor_shots` 加 `created_by`（→ users，上传人）+ 按人按天索引 + 去重部分唯一索引；新建 `competitor_viewer_readings`（在线人数读数）+ RLS |
 | `20261127124106_competitor_shots_quality.sql` | `competitor_shots` 加 `quality_tier`（格式 check）/ `quality_auto`：截图那一刻读到的直播清晰度。两列均可为空，老截图为 null。**需在 Supabase 面板 SQL Editor 手动执行（尚未应用）**；文件末尾的账本登记段已由 `npm run migrations:stamp` 生成，执行时一并登记；数据库类型（`src/lib/supabase/database.types.ts`）已含这两列 |
 
-> ⚠️ 迁移只能在 Supabase 面板 SQL Editor 手动跑（本仓库不本地 push 迁移）。042/043/044 均已应用；`20261127124106` **尚未应用**。
+> ⚠️ 迁移只能在 Supabase 面板 SQL Editor 手动跑（本仓库不本地 push 迁移）。042/043/044 均已应用；`20261127124106` **尚未应用**。部署顺序有容错：网页先上线、迁移没跑时，扩展 0.4.0 上传的 insert 因缺列被拒（`PGRST204` / `42703`），服务端（`quickShotService.ts`）会去掉两个清晰度键重插一次，上传仍然成功，只是这些图没有清晰度；仍建议先跑迁移再部署。
 >
 > **迁移前受影响的范围很窄**：截图库页面的默认视图（不带清晰度筛选）照常可用，因为列表按 `*` 取列、只有「带 `quality=` 筛选」才会把 `quality_tier` 写进查询条件（读回的行没有这两列时按 `null` 补，见 `withShotQuality`）；只有**按清晰度筛选**的检索请求会因找不到列而报错（500）。上传侧：扩展 0.4.0 带来的清晰度写不进库，insert 会被拒（PostgREST `PGRST204` / Postgres `42703`），服务端现在会**去掉 `quality_tier` / `quality_auto` 两个键重插一次**（图只上传一次，照常回 201 / 207；第一次失败的错误码与信息记进服务端日志），所以截图不会丢，只是这段时间没有清晰度；其他错误码不重试。老版本扩展不带这两个字段，不受影响。
 >
