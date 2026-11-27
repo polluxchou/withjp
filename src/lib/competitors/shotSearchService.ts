@@ -14,6 +14,7 @@ import {
   cursorFilter,
   decodeCursor,
   encodeCursor,
+  MAX_EXPANDED_ACCOUNTS,
   expandCompetitorIds,
   parseShotSearchQuery,
   type ShotCursor,
@@ -94,16 +95,21 @@ function buildShotSearchQuery(
   return q
 }
 
+/** 要查的账号数超上限 → 400，而不是拼出一条过长的 `.in()` URL 再以 500 收场。 */
+function checkExpanded(ids: string[]): ServiceResult<string[]> {
+  return ids.length > MAX_EXPANDED_ACCOUNTS ? err('invalid_input', 'too many accounts') : ok(ids)
+}
+
 export function createShotSearchService(db: ShotSearchDb) {
   /** 选了主播且要带子账号时才读竞品表；不限主播或不带子账号都不需要。 */
   async function resolveCompetitorIds(filters: ShotSearchFilters): Promise<ServiceResult<string[]>> {
-    if (filters.competitorIds.length === 0 || !filters.includeChildren) return ok(filters.competitorIds)
+    if (filters.competitorIds.length === 0 || !filters.includeChildren) return checkExpanded(filters.competitorIds)
     const res = await fetchAllRows((from, to) =>
       db.from('competitors').select('id, parent_id').order('id', { ascending: true }).range(from, to),
     )
     if (res.error) return err('db_error', res.error.message)
     const rows = (res.data ?? []) as { id: string; parent_id: string | null }[]
-    return ok(expandCompetitorIds(filters.competitorIds, rows, true))
+    return checkExpanded(expandCompetitorIds(filters.competitorIds, rows, true))
   }
 
   /** 本页涉及账号的导入场次，按账号分组；只取导入记录（source=history），不掺截图推断的场次。 */
@@ -141,7 +147,7 @@ export function createShotSearchService(db: ShotSearchDb) {
     cursor: ShotCursor | null,
   ): Promise<ServiceResult<ShotSearchPage>> {
     const ids = await resolveCompetitorIds(filters)
-    if (ids.error) return err('db_error', ids.error.message)
+    if (ids.error) return err(ids.error.code, ids.error.message)
 
     let query: ReturnType<typeof buildShotSearchQuery>
     try {

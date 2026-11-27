@@ -10,6 +10,14 @@ import { parseQualityTier, type QualityTier } from './quality.ts'
 /** 每页张数。 */
 export const SHOT_SEARCH_PAGE_SIZE = 60
 
+/** 请求里 `competitor=` 参数个数上限（按参数个数，不按去重后）。 */
+export const MAX_COMPETITOR_PARAMS = 50
+/**
+ * 展开子账号之后要查的 competitor_id 个数上限。每个 uuid 进 `.in()` 约占 37 字符的 URL，
+ * 超过这个量级会把请求撑过网关的 URL 长度上限，表现为一个说不清的 500；改成明确的 400。
+ */
+export const MAX_EXPANDED_ACCOUNTS = 300
+
 export interface ShotSearchFilters {
   /** 空数组 = 不限主播。 */
   competitorIds: string[]
@@ -108,7 +116,9 @@ export function parseShotSearchQuery(
   params: URLSearchParams,
 ): { ok: true; filters: ShotSearchFilters; cursor: ShotCursor | null } | { ok: false; error: string } {
   const competitorIds: string[] = []
-  for (const raw of params.getAll('competitor')) {
+  const rawCompetitors = params.getAll('competitor')
+  if (rawCompetitors.length > MAX_COMPETITOR_PARAMS) return { ok: false, error: 'too many competitors' }
+  for (const raw of rawCompetitors) {
     if (!isUuid(raw)) return { ok: false, error: 'invalid competitor' }
     const id = raw.toLowerCase()
     if (!competitorIds.includes(id)) competitorIds.push(id)

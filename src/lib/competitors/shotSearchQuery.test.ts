@@ -7,6 +7,8 @@ import {
   decodeCursor,
   expandCompetitorIds,
   cursorFilter,
+  MAX_COMPETITOR_PARAMS,
+  MAX_EXPANDED_ACCOUNTS,
   type ShotCursor,
 } from './shotSearchQuery.ts'
 import { compare, evalExpr } from './postgrestOrFake.ts'
@@ -71,6 +73,26 @@ test('parseShotSearchQuery：competitor 可重复、须是 uuid；children=0 关
   assert.equal(r.filters.includeChildren, false)
   assert.equal(q('competitor=abc),id.gt.0').ok, false)
   assert.equal(q('children=maybe').ok, false)
+})
+
+const uuidN = (n: number) => `55555555-5555-4555-8555-${String(n).padStart(12, '0')}`
+
+test('parseShotSearchQuery：competitor 最多 50 个，51 个 → too many competitors', () => {
+  assert.equal(MAX_COMPETITOR_PARAMS, 50)
+  const qs = (n: number) => Array.from({ length: n }, (_, i) => `competitor=${uuidN(i + 1)}`).join('&')
+  const ok = q(qs(50))
+  assert.ok(ok.ok)
+  assert.equal(ok.filters.competitorIds.length, 50)
+  const bad = q(qs(51))
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.equal(bad.error, 'too many competitors')
+  // 重复值也算：上限卡的是请求里的参数个数，不是去重之后
+  const dup = q(Array.from({ length: 51 }, () => `competitor=${P}`).join('&'))
+  assert.equal(dup.ok, false)
+})
+
+test('MAX_EXPANDED_ACCOUNTS 为 300', () => {
+  assert.equal(MAX_EXPANDED_ACCOUNTS, 300)
 })
 
 test('parseShotSearchQuery：游标解析，坏游标报错', () => {

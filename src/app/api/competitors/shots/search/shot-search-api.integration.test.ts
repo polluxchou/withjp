@@ -432,6 +432,43 @@ test('不限主播：不查竞品表，也不加 competitor_id 过滤', async ()
   assert.ok(!t.queries.some((x) => x.table === 'competitor_shots' && x.filters.some((f) => f.startsWith('competitor_id'))))
 })
 
+/** 一个主账号 + n 个子账号。 */
+function familyOf(n: number): { id: string; handle: string; display_name: string | null; parent_id: string | null; region: string | null }[] {
+  const rows = [{ id: PARENT, handle: 'p', display_name: null, parent_id: null, region: null }]
+  for (let i = 0; i < n; i++) rows.push({ id: uid('cccccccc', i + 1), handle: `c${i}`, display_name: null, parent_id: PARENT, region: null })
+  return rows
+}
+
+test('competitor 参数 50 个放行、51 个 → 400 too many competitors，不查库', async () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `competitor=${uid('dddddddd', i + 1)}`).join('&')
+  const a = setup({ competitor_shots: [shot(1)], competitors: [] })
+  assert.equal((await a.get(ids(50))).status, 200)
+
+  const b = setup({ competitor_shots: [shot(1)], competitors: [] })
+  const r = await b.get(ids(51))
+  assert.equal(r.status, 400)
+  assert.deepEqual(r.body, { data: null, error: 'too many competitors' })
+  assert.equal(b.queries.length, 0)
+})
+
+test('展开子账号后 300 个放行、301 个 → 400 too many accounts，不发超长 in() 查询', async () => {
+  const ok = setup({ competitor_shots: [shot(1)], competitors: familyOf(299) })
+  const r1 = await ok.get(`competitor=${PARENT}`)
+  assert.equal(r1.status, 200)
+  const shotsQ = ok.queries.find((x) => x.table === 'competitor_shots')!
+  assert.deepEqual(shotsQ.filters.filter((f) => f.startsWith('competitor_id')), ['competitor_id in 300'])
+
+  const over = setup({ competitor_shots: [shot(1)], competitors: familyOf(300) })
+  const r2 = await over.get(`competitor=${PARENT}`)
+  assert.equal(r2.status, 400)
+  assert.deepEqual(r2.body, { data: null, error: 'too many accounts' })
+  assert.ok(!over.queries.some((x) => x.table === 'competitor_shots'), '超限后不应再查截图')
+
+  // children=0 不展开，不受这条限制
+  const noKids = setup({ competitor_shots: [shot(1)], competitors: familyOf(300) })
+  assert.equal((await noKids.get(`competitor=${PARENT}&children=0`)).status, 200)
+})
+
 // ---------- 6. 翻页 ----------
 
 test('排序与取数：按全序、多取 1 行、游标过滤走 cursorFilter', async () => {
