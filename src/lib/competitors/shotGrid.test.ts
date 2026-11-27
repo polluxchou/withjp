@@ -66,6 +66,8 @@ function shot(id: string, shot_on: string | null): CompetitorShot {
     viewer_count: null,
     stream_started_at: null,
     captured_at: null,
+    quality_tier: null,
+    quality_auto: null,
   }
 }
 

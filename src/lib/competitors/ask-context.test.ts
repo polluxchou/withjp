@@ -256,6 +256,8 @@ function shot(over: Partial<CompetitorShot> = {}): CompetitorShot {
     viewer_count: over.viewer_count ?? null,
     stream_started_at: over.stream_started_at ?? null,
     captured_at: over.captured_at ?? null,
+    quality_tier: null,
+    quality_auto: null,
   }
 }
 

@@ -834,6 +834,8 @@ export type Database = {
           created_by: string | null
           id: string
           image_url: string
+          quality_auto: boolean | null
+          quality_tier: string | null
           shot_on: string | null
           sort_order: number
           stream_started_at: string | null
@@ -849,6 +851,8 @@ export type Database = {
           created_by?: string | null
           id?: string
           image_url: string
+          quality_auto?: boolean | null
+          quality_tier?: string | null
           shot_on?: string | null
           sort_order?: number
           stream_started_at?: string | null
@@ -863,6 +867,8 @@ export type Database = {
           created_by?: string | null
           id?: string
           image_url?: string
+          quality_auto?: boolean | null
+          quality_tier?: string | null
           shot_on?: string | null
           sort_order?: number
           stream_started_at?: string | null
