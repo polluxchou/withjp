@@ -5,7 +5,7 @@ import { cropRect } from './crop.js'
 import { bumpShots, jstDay, shotsToday } from './day.js'
 import { handleFromLiveUrl } from './liveUrl.js'
 import { needsRefresh, sessionFromAuth } from './session.js'
-import { coLiveLine, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
+import { coLiveLine, qualityLine, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
 
 test('handleFromLiveUrl：只认 tiktok.com/@handle/live', () => {
   assert.equal(handleFromLiveUrl('https://www.tiktok.com/@1MB.Dear/live?enter_from_merge=others_homepage'), '1mb.dear')
@@ -222,4 +222,13 @@ test('uploadOutcome：响应残缺（201/207 却没有 data、data 不是对象�
   }
   assert.equal(uploadOutcome({ status: 0, body: { data: null, error: 'network_error' } }, 'a').message, '网络不通，可以重试')
   assert.equal(uploadOutcome({ status: 404, body: { data: null, error: 'not_in_library' } }, '1mb.dear').message, '@1mb.dear 不在竞品库')
+})
+
+test('qualityLine：读到了写档位，自动档加 Auto；读不到写「未知」', () => {
+  assert.deepEqual(qualityLine({ tier: '720p', auto: false }), { text: '清晰度 720p', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: 'original', auto: null }), { text: '清晰度 Original', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '540p', auto: true }), { text: '清晰度 540p（Auto）', tone: 'ok' })
+  for (const q of [null, undefined, { tier: null, auto: true }, { tier: 'toString', auto: false }, { tier: 5, auto: null }]) {
+    assert.deepEqual(qualityLine(q), { text: '清晰度 未知', tone: '' })
+  }
 })

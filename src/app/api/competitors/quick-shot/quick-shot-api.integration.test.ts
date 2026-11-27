@@ -171,6 +171,8 @@ test('正常上传 → 201，截图行与读数行字段都对', async () => {
     viewer_count: 99,
     captured_at: CAPTURED_ISO,
     created_by: 'user-1',
+    quality_tier: null,
+    quality_auto: null,
   }])
   assert.deepEqual(calls.readings[0].map((x) => [x.competitor_id, x.source, x.viewer_count]), [
     ['c-dear', 'current', 99],
@@ -432,3 +434,47 @@ for (const [name, over] of [
     assert.deepEqual(r.body, { data: { today_uploads: 7, uploaded: null }, error: null })
   })
 }
+
+// ---- 清晰度：只是附加信息，绝不能让上传失败 ----
+
+test('带合法清晰度 → insertShot 收到档位与 auto', async () => {
+  const { deps, calls } = makeDeps()
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.shots[0].quality_tier, '720p')
+  assert.equal(calls.shots[0].quality_auto, true)
+})
+
+test('不带清晰度字段（老扩展）→ 两列 null，照常 201', async () => {
+  const { deps, calls } = makeDeps()
+  const r = await createQuickShotHandlers(deps).post(postReq(OK_FIELDS()))
+  assert.equal(r.status, 201)
+  assert.equal(calls.shots[0].quality_tier, null)
+  assert.equal(calls.shots[0].quality_auto, null)
+})
+
+test('quality_tier=1080p（越界）→ 两列 null，仍 201，截图照常写入', async () => {
+  const { deps, calls } = makeDeps()
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '1080p', quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.uploads, 1)
+  assert.equal(calls.shots.length, 1)
+  assert.equal(calls.shots[0].quality_tier, null)
+  assert.equal(calls.shots[0].quality_auto, null)
+})
+
+test('档位合法但 quality_auto 乱写 → auto 为 null，档位保留，仍 201', async () => {
+  const { deps, calls } = makeDeps()
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: 'Original', quality_auto: 'maybe' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.shots[0].quality_tier, 'original')
+  assert.equal(calls.shots[0].quality_auto, null)
+})
+
+test('只带 quality_auto、没有档位 → 两列 null，仍 201', async () => {
+  const { deps, calls } = makeDeps()
+  const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_auto: 'true' }))
+  assert.equal(r.status, 201)
+  assert.equal(calls.shots[0].quality_tier, null)
+  assert.equal(calls.shots[0].quality_auto, null)
+})

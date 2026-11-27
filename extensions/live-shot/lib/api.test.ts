@@ -190,6 +190,43 @@ test('upload：人数没读到就不带 viewer 字段，co_live 为空数组', a
   assert.equal(form.get('co_live'), '[]')
 })
 
+test('upload：读到清晰度 → 表单带 quality_tier / quality_auto', async () => {
+  const storage = memoryStorage(VALID)
+  const f = fakeFetch({ [BACKEND]: { status: 201, json: { data: {}, error: null } } })
+  const api = createApi({ ...CFG, storage, fetchImpl: f.impl, now: () => NOW })
+  await api.upload({ blob: new Blob([], { type: 'image/webp' }), handle: 'a', reading: { ...EMPTY_READING, quality: { tier: '720p', auto: true } } })
+  const form = f.calls[0].init.body as FormData
+  assert.equal(form.get('quality_tier'), '720p')
+  assert.equal(form.get('quality_auto'), 'true')
+})
+
+test('upload：auto 为 false 也如实带上；auto 没读到只带档位', async () => {
+  const storage = memoryStorage(VALID)
+  const f = fakeFetch({ [BACKEND]: { status: 201, json: { data: {}, error: null } } })
+  const api = createApi({ ...CFG, storage, fetchImpl: f.impl, now: () => NOW })
+  await api.upload({ blob: new Blob([], { type: 'image/webp' }), handle: 'a', reading: { ...EMPTY_READING, quality: { tier: 'original', auto: false } } })
+  const f1 = f.calls[0].init.body as FormData
+  assert.equal(f1.get('quality_tier'), 'original')
+  assert.equal(f1.get('quality_auto'), 'false')
+  await api.upload({ blob: new Blob([], { type: 'image/webp' }), handle: 'a', reading: { ...EMPTY_READING, quality: { tier: '360p', auto: null } } })
+  const f2 = f.calls[1].init.body as FormData
+  assert.equal(f2.get('quality_tier'), '360p')
+  assert.equal(f2.has('quality_auto'), false)
+})
+
+test('upload：清晰度缺失（没有 quality / null / 档位读不到）→ 表单不含这两个键', async () => {
+  const storage = memoryStorage(VALID)
+  const f = fakeFetch({ [BACKEND]: { status: 201, json: { data: {}, error: null } } })
+  const api = createApi({ ...CFG, storage, fetchImpl: f.impl, now: () => NOW })
+  const cases = [EMPTY_READING, { ...EMPTY_READING, quality: null }, { ...EMPTY_READING, quality: { tier: null, auto: true } }]
+  for (const reading of cases) await api.upload({ blob: new Blob([], { type: 'image/webp' }), handle: 'a', reading })
+  for (const c of f.calls) {
+    const form = c.init.body as FormData
+    assert.equal(form.has('quality_tier'), false)
+    assert.equal(form.has('quality_auto'), false)
+  }
+})
+
 test('upload：非 JSON 响应（如网关 413/504 的 HTML）→ 保留状态码，body.error 为 bad_response', async () => {
   const storage = memoryStorage(VALID)
   const html = (async () => ({ ok: false, status: 413, json: async () => { throw new SyntaxError('Unexpected token <') } })) as unknown as typeof fetch

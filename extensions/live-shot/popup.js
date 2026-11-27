@@ -7,9 +7,9 @@ import { cropRect } from './lib/crop.js'
 import { bumpShots, shotsToday } from './lib/day.js'
 import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/history.js'
 import { handleFromLiveUrl } from './lib/liveUrl.js'
-import { evictionNotice, isStale, shotKey, stampTime, stripOrder, tileTime } from './lib/stash.js'
+import { evictionNotice, isStale, shotKey, stampTime, stashReading, stripOrder, tileTime } from './lib/stash.js'
 import { insertStash, listStash, markPartial, removeStash } from './lib/stashDb.js'
-import { coLiveLine, readingState, uploadOutcome } from './lib/view.js'
+import { coLiveLine, qualityLine, readingState, uploadOutcome } from './lib/view.js'
 
 // Vercel 函数请求体上限 4.5MB（比后台 validateImage 的 5MB 小），编码目标留余量到 4MB
 const MAX_BYTES = 4 * 1024 * 1024
@@ -288,13 +288,7 @@ async function captureNow() {
     id: crypto.randomUUID(),
     handle,
     blob: shot.blob,
-    reading: {
-      capturedAt: reading.capturedAt,
-      viewer: reading.viewer || null,
-      viewerSource: reading.viewerSource || null,
-      coLive: reading.coLive || null,
-      coLiveStatus: reading.coLiveStatus || null,
-    },
+    reading: stashReading(reading),
     partial: false,
   }
   let notice = ''
@@ -411,6 +405,9 @@ function renderDetail(it, status = null, actionLabel = null) {
   const co = coLiveLine(rd.coLiveStatus, rd.coLive)
   $('detail-colive').textContent = co.text
   $('detail-colive').className = `line ${co.tone}`
+  const ql = qualityLine(rd.quality)
+  $('detail-quality').textContent = ql.text
+  $('detail-quality').className = `line ${ql.tone}`
   // 后台已有的放在「已过期」前面：过期了也能放心删；人数待补的仍按原来的提示走
   const st =
     status ||

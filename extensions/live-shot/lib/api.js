@@ -159,6 +159,12 @@ export function createApi({ apiBase, supabaseUrl, anonKey, storage, fetchImpl = 
     if (reading.viewer) form.set('viewer_text', reading.viewer)
     if (reading.viewerSource) form.set('viewer_source', reading.viewerSource)
     form.set('co_live', JSON.stringify(reading.coLive || []))
+    // 清晰度读到才带；读不到不传，后台两列留空。档位是否合法由后台判断，非法值后台丢弃、不影响上传
+    const q = reading.quality
+    if (q && typeof q.tier === 'string' && q.tier !== '') {
+      form.set('quality_tier', q.tier)
+      if (typeof q.auto === 'boolean') form.set('quality_auto', String(q.auto))
+    }
     return call('POST', form)
   }
 

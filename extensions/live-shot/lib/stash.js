@@ -1,6 +1,7 @@
 // 本地暂存区的规则：上限、挤掉谁、何时过期、缩略图下的时间文字。纯函数，node 测试。
 // 存取在 stashDb.js（IndexedDB），这里不碰任何浏览器 API。
-// 一条暂存记录：{ id, handle, blob, reading: { capturedAt, viewer, viewerSource, coLive, coLiveStatus }, partial }
+// 一条暂存记录：{ id, handle, blob, reading: { capturedAt, viewer, viewerSource, coLive, coLiveStatus, quality }, partial }
+// quality = { tier: string | null, auto: boolean | null } | null，截图那一刻从播放器读到的清晰度；读不到为 null
 
 export const STASH_MAX = 9
 // 后台只认 24 小时内的截图时刻，超了会悄悄改用服务器时间、归错日期。
@@ -16,6 +17,24 @@ const validMs = (ms) => typeof ms === 'number' && Number.isFinite(ms) && Math.ab
 function capturedAtOf(item) {
   const c = item && item.reading ? item.reading.capturedAt : undefined
   return validMs(c) ? c : null
+}
+
+// 页内读数 → 暂存记录里的 reading（存进 IndexedDB 的就是它）。
+// quality 形状不对一律当没读到（null）；这里不判断档位是否合法，那是后台的事
+export function stashReading(reading) {
+  const q = reading.quality
+  const quality =
+    q && typeof q === 'object' && !Array.isArray(q) && (typeof q.tier === 'string' || q.tier === null)
+      ? { tier: q.tier, auto: typeof q.auto === 'boolean' ? q.auto : null }
+      : null
+  return {
+    capturedAt: reading.capturedAt,
+    viewer: reading.viewer || null,
+    viewerSource: reading.viewerSource || null,
+    coLive: reading.coLive || null,
+    coLiveStatus: reading.coLiveStatus || null,
+    quality,
+  }
 }
 
 // 从旧到新；截图时刻坏了的当作最旧（最先被挤）；同一时刻按 id 定序，结果确定

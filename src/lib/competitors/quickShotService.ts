@@ -3,6 +3,7 @@
 // 不 import 'next/server'，依赖全部注入，route.ts 只负责绑定真实依赖并转成 NextResponse，
 // 本文件由 node --test 直接跑。
 // 鉴权只认 Authorization: Bearer —— 调用方是浏览器扩展，没有后台网页的 Cookie。
+import { parseShotQuality, type QualityTier } from './quality.ts'
 import {
   QUICK_SHOT_TAG, bearerToken, buildReadings, indexByHandle, jstDayBounds, normalizeHandle, parseCoLive, parseShotKeys,
   parseViewerSource, parseViewerText, resolveCapturedAt, shotOnFor, toViewerCount, type CompetitorRef, type ReadingRow,
@@ -24,6 +25,9 @@ export interface ShotRow {
   viewer_count: number | null
   captured_at: string
   created_by: string
+  /** 截图时直播间的清晰度档位；读不到 / 非法 / 老扩展没传一律 null，绝不因它拒绝上传。 */
+  quality_tier: QualityTier | null
+  quality_auto: boolean | null
 }
 
 export interface QuickShotDeps {
@@ -121,6 +125,8 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
     const shotOn = shotOnFor(capturedAt)
     // 当前房间人数原文同样过 16 字符闸门：超长按「没读到」处理，不喂给人数解析、不入库
     const viewerText = parseViewerText(form.get('viewer_text'))
+    // 清晰度只是附加信息：缺失、非法、越界都当没读到（两列 null），不影响上传
+    const quality = parseShotQuality(form.get('quality_tier'), form.get('quality_auto'))
 
     // 重试幂等：第一次其实全部写成功、只是响应在路上丢了，人点重试时同一读数时刻会再来一次——
     // 不重复传桶、不重复写截图；读数照常补写（route 层是 upsert 忽略重复），
@@ -141,6 +147,8 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
         viewer_count: toViewerCount(viewerText),
         captured_at: capturedAtIso,
         created_by: user.id,
+        quality_tier: quality.tier,
+        quality_auto: quality.auto,
       })
       if (!shot) return fail(500, 'db_error')
       shotId = shot.id

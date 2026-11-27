@@ -56,6 +56,25 @@ export function coLiveLine(status, coLive) {
   }
 }
 
+// 确认页上的清晰度一行：读到了写档位（自动档加 Auto），没读到写「未知」。只是提示，不拦上传。
+// 用 switch 而不是对象查表：避免 'toString' 这类原型键被当成档位。
+export function qualityLine(quality) {
+  const tier = quality && typeof quality === 'object' ? quality.tier : null
+  let label = null
+  switch (tier) {
+    case 'original':
+      label = 'Original'
+      break
+    case '720p':
+    case '540p':
+    case '360p':
+      label = tier
+      break
+  }
+  if (!label) return { text: '清晰度 未知', tone: '' }
+  return { text: `清晰度 ${label}${quality.auto === true ? '（Auto）' : ''}`, tone: 'ok' }
+}
+
 // 上传响应 → 弹窗怎么显示、暂存区怎么处理。
 // 只有带 data 的 201 才算传完、移出暂存区；207 = 截图已入库、人数没写进去，留着并标「人数待补」
 // （再传一次后台按截图时刻认出同一张，只补写人数）；其它一律当失败，图留着、底部计数不动。
