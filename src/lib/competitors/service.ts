@@ -474,7 +474,8 @@ export async function addShot(
     })
     .select('*').single()
   if (error) return err('db_error', error.message)
-  return ok(data as CompetitorShot)
+  // select('*') 读回的行在迁移前没有 quality 两列：与别的读取路径一样在边界补成 null
+  return ok(withShotQuality(data as CompetitorShot))
 }
 
 export async function updateShot(
