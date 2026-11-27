@@ -3,8 +3,10 @@ import { handleFromLiveUrl } from './liveUrl.js'
 
 const SCALE_EPSILON = 1e-3
 
-export function readingState(handle, reading) {
+// timedOut：页内读取到点没返回（lib/timeout.js 的 ReadTimeoutError），单独说一句，别冒充「没找到直播画面」
+export function readingState(handle, reading, timedOut = false) {
   if (!handle) return { kind: 'error', message: '当前页不是直播间' }
+  if (timedOut === true) return { kind: 'error', message: '读取超时，请重试' }
   if (!reading || !reading.clip || !reading.clip.ready || !reading.clip.clip) {
     return { kind: 'error', message: '没找到直播画面' }
   }

@@ -5,7 +5,7 @@ import { cropRect } from './crop.js'
 import { bumpShots, jstDay, shotsToday } from './day.js'
 import { handleFromLiveUrl } from './liveUrl.js'
 import { needsRefresh, sessionFromAuth } from './session.js'
-import { READ_TIMEOUT_MS, withTimeout } from './timeout.js'
+import { READ_TIMEOUT_MS, ReadTimeoutError, isReadTimeout, withTimeout } from './timeout.js'
 import { coLiveLine, qualityLine, readingNotice, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
 
 test('handleFromLiveUrl：只认 tiktok.com/@handle/live', () => {
@@ -259,7 +259,23 @@ test('withTimeout：按时结束就原样给结果（成功或失败），计时
 test('withTimeout：到点还没结束 → 以 timeout 失败（弹窗按读取失败处理），不等原 Promise', async () => {
   const never = new Promise(() => {})
   const t0 = Date.now()
-  await assert.rejects(() => withTimeout(never, 20), /timeout/)
+  await assert.rejects(() => withTimeout(never, 20), (e: unknown) => e instanceof ReadTimeoutError && isReadTimeout(e))
   assert.ok(Date.now() - t0 < 1000)
   assert.ok(READ_TIMEOUT_MS >= 6000 && READ_TIMEOUT_MS <= 10_000, '比页内总截止（约 4s）宽，又不让弹窗干等')
+})
+
+test('isReadTimeout：只认 withTimeout 到点抛的那一种；executeScript 自己抛的错不算超时', async () => {
+  let caught: unknown = null
+  try { await withTimeout(new Promise(() => {}), 10) } catch (e) { caught = e }
+  assert.equal(isReadTimeout(caught), true)
+  let other: unknown = null
+  try { await withTimeout(Promise.reject(new Error('timeout')), 1000) } catch (e) { other = e }
+  assert.equal(isReadTimeout(other), false, '消息碰巧叫 timeout 的普通错误不算')
+  for (const v of [null, undefined, 'timeout', { name: 'ReadTimeoutError' }]) assert.equal(isReadTimeout(v), false, String(v))
+})
+
+test('readingState：读取超时 → 单独一句「读取超时，请重试」；不是直播间仍优先', () => {
+  assert.deepEqual(readingState('1mb.dear', null, true), { kind: 'error', message: '读取超时，请重试' })
+  assert.deepEqual(readingState(null, null, true), { kind: 'error', message: '当前页不是直播间' })
+  assert.deepEqual(readingState('1mb.dear', null), { kind: 'error', message: '没找到直播画面' }, '没超时的读取失败照旧')
 })

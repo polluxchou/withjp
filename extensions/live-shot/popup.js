@@ -9,7 +9,7 @@ import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/histor
 import { handleFromLiveUrl } from './lib/liveUrl.js'
 import { evictionNotice, isStale, shotKey, stampTime, stashReading, stripOrder, tileTime } from './lib/stash.js'
 import { insertStash, listStash, markPartial, removeStash } from './lib/stashDb.js'
-import { READ_TIMEOUT_MS, withTimeout } from './lib/timeout.js'
+import { READ_TIMEOUT_MS, isReadTimeout, withTimeout } from './lib/timeout.js'
 import { coLiveLine, qualityLine, readingNotice, readingState, uploadOutcome } from './lib/view.js'
 
 // Vercel 函数请求体上限 4.5MB（比后台 validateImage 的 5MB 小），编码目标留余量到 4MB
@@ -262,20 +262,22 @@ async function captureNow() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   const handle = tab && tab.url ? handleFromLiveUrl(tab.url) : null
   let reading = null
+  let timedOut = false
   if (handle) {
     try {
-      // 页内读取自己有约 4s 的总截止；executeScript 本身卡住（页面无响应、标签页被冻结）时到点按读取失败处理，
-      // 与它抛错同一条路（「没找到直播画面」+ 重试），不让弹窗一直停在「读取中…」
+      // 页内读取自己有总截止；executeScript 本身卡住（页面无响应、标签页被冻结）时到点放弃，
+      // 弹窗说「读取超时，请重试」（与 executeScript 抛错的「没找到直播画面」分开），不让弹窗一直停在「读取中…」
       const [res] = await withTimeout(
         chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readLivePage, args: [PROBE_CONFIG] }),
         READ_TIMEOUT_MS,
       )
       reading = res ? res.result : null
-    } catch {
+    } catch (e) {
       reading = null
+      timedOut = isReadTimeout(e)
     }
   }
-  const st = readingState(handle, reading)
+  const st = readingState(handle, reading, timedOut)
   if (st.kind === 'error') return fail(handle, st.message, prepare)
 
   const shot = await captureCrop(tab, reading).catch(() => ({ error: '截图失败，可以重试' }))
