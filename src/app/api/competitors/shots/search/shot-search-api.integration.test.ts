@@ -767,7 +767,55 @@ test('场次只取与本页截图开播时刻窗口有交集的：边界上下�
   assert.equal(byId[uid('bbbbbbbb', 3)], `${CHILD}|2026-11-02T08:00:00.000Z`, 'D 下播恰好等于开播时刻，仍并入')
 })
 
-test('本页没有任何截图带自报开播时刻：不查开播记录（没有可归的场次）', async () => {
+test('扩展上传的图没有自报开播：captured_at 落在导入场次内 → 并入该场（带标题与点赞），并按 captured_at 取场次', async () => {
+  const sessions = [
+    { id: 's1', competitor_id: PARENT, started_at: '2026-11-02T10:00:00+00:00', ended_at: '2026-11-02T12:00:00+00:00', title: '夜场', likes: 1234 },
+    // 窗口之外的别的日子：不该被取回
+    { id: 's2', competitor_id: PARENT, started_at: '2026-11-09T10:00:00+00:00', ended_at: '2026-11-09T12:00:00+00:00', title: '下周', likes: 1 },
+  ]
+  const rows = [
+    // 扩展上传：只有 captured_at
+    shot(1, { stream_started_at: null, captured_at: '2026-11-02T10:30:00+00:00' }),
+    // 自报开播的老图，与上面同一场
+    shot(2, { stream_started_at: '2026-11-02T10:00:20+00:00', captured_at: '2026-11-02T10:10:00+00:00' }),
+    // 扩展上传，但 captured_at 在下播之后、没有别的场次可对 → 仍是未标开播
+    shot(3, { stream_started_at: null, captured_at: '2026-11-02T13:00:00+00:00' }),
+    // 两个时刻都没有 → 未标开播
+    shot(4, { stream_started_at: null, captured_at: null }),
+  ]
+  const t = setup({ competitor_shots: rows, competitor_live_sessions: sessions })
+  const p = pageOf((await t.get()).body)
+  const byId = Object.fromEntries(p.shots.map((s) => [s.id, s.session_key]))
+  const hitKey = `${PARENT}|2026-11-02T10:00:00.000Z`
+  assert.equal(byId[uid('bbbbbbbb', 1)], hitKey)
+  assert.equal(byId[uid('bbbbbbbb', 2)], hitKey)
+  assert.equal(p.sessions[hitKey].title, '夜场')
+  assert.equal(p.sessions[hitKey].likes, 1234)
+  assert.equal(byId[uid('bbbbbbbb', 3)], `${PARENT}|undated|2026-11-02`)
+  assert.equal(byId[uid('bbbbbbbb', 4)], `${PARENT}|undated|2026-11-02`)
+  // 探针时刻 10:30:00、10:00:20、13:00:00 → 窗口 [09:50:20, 13:10:00]
+  const liveQ = t.queries.filter((x) => x.table === 'competitor_live_sessions')
+  assert.equal(liveQ.length, 1)
+  assert.deepEqual(liveQ[0].filters, ['competitor_id in 1', 'started_at <= 2026-11-02T13:10:00.000Z'])
+  assert.deepEqual((liveQ[0].returned ?? []).map((r) => r.title), ['夜场'])
+})
+
+test('本页只有扩展上传的图（没有任何自报开播、有 captured_at）：照样按 captured_at 查并归场', async () => {
+  const t = setup({
+    competitor_shots: [shot(1, { stream_started_at: null, captured_at: '2026-11-02T10:30:00+00:00' })],
+    competitor_live_sessions: [
+      { id: 's1', competitor_id: PARENT, started_at: '2026-11-02T10:00:00+00:00', ended_at: '2026-11-02T12:00:00+00:00', title: '夜场', likes: 7 },
+    ],
+  })
+  const p = pageOf((await t.get()).body)
+  assert.equal(p.shots[0].session_key, `${PARENT}|2026-11-02T10:00:00.000Z`)
+  assert.equal(p.sessions[p.shots[0].session_key].likes, 7)
+  const liveQ = t.queries.filter((x) => x.table === 'competitor_live_sessions')
+  assert.equal(liveQ.length, 1)
+  assert.deepEqual(liveQ[0].filters, ['competitor_id in 1', 'started_at <= 2026-11-02T10:40:00.000Z'])
+})
+
+test('本页没有任何截图带自报开播时刻、也没有 captured_at：不查开播记录（没有可归的场次）', async () => {
   const t = setup({
     competitor_shots: [shot(1, { stream_started_at: null }), shot(2, { stream_started_at: 'garbage' })],
     competitor_live_sessions: [],

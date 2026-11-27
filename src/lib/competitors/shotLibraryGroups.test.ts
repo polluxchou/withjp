@@ -393,3 +393,22 @@ test('shotsForLightbox：点开的那张在排序后的数组里仍能按 id 找
     assert.equal(lightboxDateKey(group, s.id), s.shot_on)
   }
 })
+
+test('同一场里既有自报开播、也有靠 captured_at 并入的图：开播时刻取自场次信息，档位汇总与最新排序照常', () => {
+  const own = shot('own', S1.key, {
+    stream_started_at: '2026-11-20T09:03:00+00:00',
+    captured_at: '2026-11-20T09:30:00Z',
+    quality_tier: '720p',
+  })
+  // 扩展上传：stream_started_at 为空，但 session_key 已指向导入场次
+  const ext = shot('ext', S1.key, { captured_at: '2026-11-20T11:00:00Z', quality_tier: '1080p60' })
+  const lone = shot('lone', undated(A, '2026-11-20').key, { captured_at: '2026-11-20T11:30:00Z' })
+  const groups = mergePage([], page([lone, ext, own], [S1, undated(A, '2026-11-20')]))
+  const g = groups.find((x) => x.key === S1.key)!
+  assert.equal(g.startedAt, S1.startedAt, '标题行的开播时刻来自场次信息，不看各张图的 stream_started_at')
+  assert.equal(g.info?.likes, 900)
+  assert.deepEqual(g.tiers, ['1080p60', '720p'])
+  assert.deepEqual(g.shots.map((s) => s.id), ['ext', 'own'])
+  // 同一天里按组内最新 captured_at 倒序：未标开播那组（11:30）在前，场次组（最新 11:00）在后
+  assert.deepEqual(groups.map((x) => x.key), [`${A}|undated|2026-11-20`, S1.key])
+})
