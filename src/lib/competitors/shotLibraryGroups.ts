@@ -11,7 +11,7 @@
 // 按「最新一张截图时刻」排则与翻页同向：一个分组的最新一张在它首次出现时就已确定（后续页只带来更早的图），
 // 所以后到的分组只会排在已有分组之后——翻页只追加，不会插队。分组标题行上仍显示开播时刻（startedAt 不变）。
 import { compareQualityTier, shotQualityTier, type QualityTier } from './quality.ts'
-import { UNDATED_KEY } from './shotGrid.ts'
+import { compareShotsChronological, UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 
@@ -86,6 +86,18 @@ function compareGroups(a: ShotGroup, b: ShotGroup): number {
 export function lightboxDateKey(shots: readonly Pick<SearchShot, 'id' | 'shot_on'>[], shotId: string): string {
   const clicked = shots.find((s) => s.id === shotId) ?? shots[0]
   return clicked?.shot_on ?? UNDATED_KEY
+}
+
+/**
+ * 喂给灯箱的截图顺序：时间正序（最早在前、末张最新）。
+ * 灯箱沿用相册的约定——末张是封面、左箭头 = 更早、胶片条与「n / N」、下载序号 _1 都按这个正序——
+ * 而分组里的 shots 是接口顺序（最新在前，缩略图网格照此显示，别改）。所以只在传给灯箱时重排，
+ * 比较器与相册 groupShotsByDate 共用 compareShotsChronological。返回新数组，不改入参。
+ */
+export function shotsForLightbox<T extends Pick<SearchShot, 'sort_order' | 'captured_at' | 'created_at' | 'id'>>(
+  shots: readonly T[],
+): T[] {
+  return [...shots].sort(compareShotsChronological)
 }
 
 /**

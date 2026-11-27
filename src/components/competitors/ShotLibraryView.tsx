@@ -10,7 +10,7 @@ import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
 import { qualityDisplay, qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
-import { firstNewShotId, lightboxDateKey, mergePage, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
+import { firstNewShotId, lightboxDateKey, mergePage, shotsForLightbox, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
 import { applyFilterEdit } from '@/lib/competitors/shotLibraryEdit'
 import { describeStatus } from '@/lib/competitors/shotLibraryStatus'
 import { readFilters, toQuery, type ShotLibraryFilters } from '@/lib/competitors/shotLibraryUrl'
@@ -174,6 +174,9 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
 
   const openGroup = open ? groups.find((g) => g.key === open.groupKey) : undefined
   const openCompetitor = openGroup ? optionById.get(openGroup.competitorId) : undefined
+  // 灯箱要时间正序（最早在前、末张是封面），分组里的 shots 是接口顺序（最新在前，缩略图网格照此显示）。
+  // 必须 useMemo：灯箱的预加载 effect 依赖 shots 的引用，每次渲染换新数组会让它反复重跑。
+  const lightboxShots = useMemo(() => (openGroup ? shotsForLightbox(openGroup.shots) : []), [openGroup])
 
   const groupTitle = (g: ShotGroup) => {
     const c = optionById.get(g.competitorId)
@@ -325,7 +328,7 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
           // 换一组就重新挂载，选中项不带着上一组的值过来（同 ShotAlbum）。
           key={openGroup.key}
           // 一组 = 同一主播的同一场：灯箱的下载文件名与开播时区只认一个账号，所以按组传而不是整页平铺。
-          shots={openGroup.shots}
+          shots={lightboxShots}
           initialId={open.shotId}
           handle={openCompetitor?.handle ?? ''}
           region={openCompetitor?.region ?? null}

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { firstNewShotId, lightboxDateKey, mergePage, type ShotGroup } from './shotLibraryGroups.ts'
-import { UNDATED_KEY } from './shotGrid.ts'
+import { firstNewShotId, lightboxDateKey, mergePage, shotsForLightbox, type ShotGroup } from './shotLibraryGroups.ts'
+import { coverOf, groupShotsByDate, UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 import type { QualityTier } from './quality.ts'
@@ -307,4 +307,89 @@ test('firstNewShotId：按页面顺序找第一张不在旧集合里的图（新
   assert.equal(firstNewShotId(g2, prev), 's3')
   assert.equal(firstNewShotId(g1, prev), null)
   assert.equal(firstNewShotId([], new Set()), null)
+})
+
+// ---- shotsForLightbox：灯箱要时间正序，库里分组是接口顺序（最新在前） ----
+
+const ids = (xs: readonly { id: string }[]) => xs.map((s) => s.id)
+
+test('shotsForLightbox：最新在前的分组被翻成最早在前，末张是最新一张（封面）', () => {
+  const group = [
+    shot('c', 'k', { captured_at: '2026-11-20T12:00:00Z' }),
+    shot('b', 'k', { captured_at: '2026-11-20T11:00:00Z' }),
+    shot('a', 'k', { captured_at: '2026-11-20T10:00:00Z' }),
+  ]
+  const out = shotsForLightbox(group)
+  assert.deepEqual(ids(out), ['a', 'b', 'c'])
+  assert.equal(coverOf(out)?.id, 'c')
+})
+
+test('shotsForLightbox：Z 与 +00:00 混写、小数秒位数不一，按数值比而不是字符串比', () => {
+  // 字符串比较时 '...:00Z' 与 '...:00.5+00:00' 的先后会排错；数值比较下 early < mid < late
+  const early = shot('early', 'k', { captured_at: '2026-11-20T10:00:00Z' })
+  const mid = shot('mid', 'k', { captured_at: '2026-11-20T10:00:00.5+00:00' })
+  const late = shot('late', 'k', { captured_at: '2026-11-20T10:00:01Z' })
+  assert.deepEqual(ids(shotsForLightbox([late, mid, early])), ['early', 'mid', 'late'])
+  // 同一时刻的两种写法不分先后，落到 id 兜底
+  const z = shot('b', 'k', { captured_at: '2026-11-20T10:00:00Z' })
+  const off = shot('a', 'k', { captured_at: '2026-11-20T10:00:00+00:00' })
+  assert.deepEqual(ids(shotsForLightbox([z, off])), ['a', 'b'])
+})
+
+test('shotsForLightbox：captured_at 为空时退回 created_at（与相册同口径）', () => {
+  const withCapture = shot('x', 'k', { captured_at: '2026-11-20T10:30:00Z', created_at: '2026-11-21T00:00:00Z' })
+  const manual = shot('y', 'k', { captured_at: null, created_at: '2026-11-20T10:00:00Z' })
+  assert.deepEqual(ids(shotsForLightbox([withCapture, manual])), ['y', 'x'])
+})
+
+test('shotsForLightbox：sort_order 优先于时间；时刻相同再按 id', () => {
+  const t = '2026-11-20T10:00:00Z'
+  const out = shotsForLightbox([
+    shot('z', 'k', { sort_order: 0, captured_at: t }),
+    shot('b', 'k', { sort_order: 1, captured_at: '2026-11-20T09:00:00Z' }),
+    shot('a', 'k', { sort_order: 0, captured_at: t }),
+  ])
+  assert.deepEqual(ids(out), ['a', 'z', 'b'])
+})
+
+test('shotsForLightbox：时刻读不出（NaN）的落到 id 兜底，不炸', () => {
+  const out = shotsForLightbox([
+    shot('b', 'k', { captured_at: 'not-a-time', created_at: 'also-bad' }),
+    shot('a', 'k', { captured_at: 'not-a-time', created_at: 'also-bad' }),
+  ])
+  assert.deepEqual(ids(out), ['a', 'b'])
+})
+
+test('shotsForLightbox：不改入参（库里分组的缩略图顺序必须保持最新在前）', () => {
+  const group = Object.freeze([
+    shot('c', 'k', { captured_at: '2026-11-20T12:00:00Z' }),
+    shot('a', 'k', { captured_at: '2026-11-20T10:00:00Z' }),
+  ])
+  const out = shotsForLightbox(group)
+  assert.deepEqual(ids(group), ['c', 'a'])
+  assert.notEqual(out, group)
+})
+
+test('shotsForLightbox：与相册 groupShotsByDate 的同日顺序逐位一致（共用同一个比较器）', () => {
+  const shots = [
+    shot('d', 'k', { captured_at: '2026-11-20T10:00:00.25+00:00', sort_order: 1 }),
+    shot('c', 'k', { captured_at: '2026-11-20T10:00:00Z' }),
+    shot('b', 'k', { captured_at: null, created_at: '2026-11-20T09:00:00Z' }),
+    shot('a', 'k', { captured_at: '2026-11-20T10:00:00Z' }),
+  ]
+  const album = groupShotsByDate(shots).get('2026-11-20') ?? []
+  assert.deepEqual(ids(shotsForLightbox(shots)), ids(album))
+})
+
+test('shotsForLightbox：点开的那张在排序后的数组里仍能按 id 找到，lightboxDateKey 取它自己的 shot_on', () => {
+  const group = [
+    shot('new', 'k', { shot_on: '2026-11-21', captured_at: '2026-11-21T00:30:00Z' }),
+    shot('old', 'k', { shot_on: '2026-11-20', captured_at: '2026-11-20T23:30:00Z' }),
+  ]
+  const ordered = shotsForLightbox(group)
+  assert.deepEqual(ids(ordered), ['old', 'new'])
+  for (const s of group) {
+    assert.equal(ordered.find((x) => x.id === s.id), s, '同一对象引用，不复制')
+    assert.equal(lightboxDateKey(group, s.id), s.shot_on)
+  }
 })
