@@ -224,7 +224,7 @@ test('getCompetitorBoard：索引吃瘦查询的行；assembleBoard 的实参依
   )
   assert.match(
     body,
-    /assembleBoard\(\s*\(compRes\.data \?\? \[\]\) as Competitor\[\],\s*\(snapRes\.data \?\? \[\]\) as CompetitorSnapshot\[\],\s*\(shotRes\.data \?\? \[\]\) as CompetitorShot\[\],\s*true,\s*\(descRes\.data \?\? \[\]\) as CompetitorDescription\[\],\s*\(liveRes\.data \?\? \[\]\) as BoardLiveSession\[\],\s*\{ \.\.\.index, shotsLoadedFrom: loadedFrom \},?\s*\)/,
+    /assembleBoard\(\s*\(compRes\.data \?\? \[\]\) as Competitor\[\],\s*\(snapRes\.data \?\? \[\]\) as CompetitorSnapshot\[\],\s*\(\(shotRes\.data \?\? \[\]\) as CompetitorShot\[\]\)\.map\(withShotQuality\),\s*true,\s*\(descRes\.data \?\? \[\]\) as CompetitorDescription\[\],\s*\(liveRes\.data \?\? \[\]\) as BoardLiveSession\[\],\s*\{ \.\.\.index, shotsLoadedFrom: loadedFrom \},?\s*\)/,
   )
 })
 
