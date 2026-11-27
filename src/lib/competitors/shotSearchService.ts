@@ -63,12 +63,15 @@ export type ShotSearchDb = ReturnType<typeof createServerClient>
  * 这种带双引号的时间戳写进 `.or()`（见 cursorFilter），本环境没有 PostgREST 可跑，只在内存替身里按语义验证过；
  * 引号语法与微秒等值比较是否被真 PostgREST 接受，需要在真库上核对一次。
  * 多个 `.or()`（清晰度混选 + 游标）靠 postgrest-js 对 `or` 参数重复 append、PostgREST 把重复参数当 AND。
+ * 核对方法：在真库上只读运行 `npm run verify:shot-search`（见 scripts/verify-shot-search-live.mjs）。
  */
-function buildShotSearchQuery(
+export function buildShotSearchQuery(
   db: ShotSearchDb,
   filters: ShotSearchFilters,
   competitorIds: string[],
   cursor: ShotCursor | null,
+  /** 每页张数；只有核对脚本（scripts/verify-shot-search-live.mjs）会改它，生产调用方一律用默认值。 */
+  pageSize: number = SHOT_SEARCH_PAGE_SIZE,
 ) {
   let q = db
     .from('competitor_shots')
@@ -76,7 +79,7 @@ function buildShotSearchQuery(
     .order('shot_on', { ascending: false, nullsFirst: false })
     .order('captured_at', { ascending: false, nullsFirst: false })
     .order('id', { ascending: false })
-    .limit(SHOT_SEARCH_PAGE_SIZE + 1)
+    .limit(pageSize + 1)
 
   if (competitorIds.length > 0) q = q.in('competitor_id', competitorIds)
 
@@ -165,13 +168,16 @@ export function createShotSearchService(db: ShotSearchDb) {
   async function searchShots(
     filters: ShotSearchFilters,
     cursor: ShotCursor | null,
+    /** 每页张数，默认 SHOT_SEARCH_PAGE_SIZE；只有核对脚本会传别的值。 */
+    pageSize: number = SHOT_SEARCH_PAGE_SIZE,
   ): Promise<ServiceResult<ShotSearchPage>> {
+    if (!Number.isInteger(pageSize) || pageSize < 1) return err('invalid_input', 'invalid page size')
     const ids = await resolveCompetitorIds(filters)
     if (ids.error) return err(ids.error.code, ids.error.message)
 
     let query: ReturnType<typeof buildShotSearchQuery>
     try {
-      query = buildShotSearchQuery(db, filters, ids.data, cursor)
+      query = buildShotSearchQuery(db, filters, ids.data, cursor, pageSize)
     } catch (e) {
       // cursorFilter 对不合法的游标值抛错；路由层已校验过，这里是不只依赖调用方的第二道。
       return err('invalid_input', e instanceof Error ? e.message : 'invalid cursor')
@@ -181,8 +187,8 @@ export function createShotSearchService(db: ShotSearchDb) {
 
     // 迁移前的行没有 quality 两列（undefined）：在行进入界面的边界补成 null
     const fetched = ((res.data ?? []) as unknown as CompetitorShot[]).map(withShotQuality)
-    const hasMore = fetched.length > SHOT_SEARCH_PAGE_SIZE
-    const rows = hasMore ? fetched.slice(0, SHOT_SEARCH_PAGE_SIZE) : fetched
+    const hasMore = fetched.length > pageSize
+    const rows = hasMore ? fetched.slice(0, pageSize) : fetched
 
     let nextCursor: string | null = null
     if (hasMore) {
