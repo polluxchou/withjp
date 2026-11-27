@@ -517,14 +517,16 @@ export async function readLivePage(cfg) {
     }
     function popoverOf(n) { return n && n.closest ? n.closest(POPOVER_SEL) : null }
     function isNew(p) { return preExisting.indexOf(p) < 0 }
-    // Quality 行：在设置面板（.setting-menu）里、或在悬停之后才出现的弹层里——页面上别的菜单里长得像的行不算；
+    // Quality 行：必须在 POPOVER_SEL 弹层里（隐藏样式只藏得住、关闭等待只等得到这种弹层），并且这个弹层是设置面板
+    // （行在 .setting-menu 里）或悬停之后才出现的——页面上别的菜单里长得像的行不算；
     // menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
     function findRow() {
       var rows = doc.querySelectorAll('[role="menuitem"]') || []
       for (var i = 0; i < rows.length; i++) {
-        var inMenu = rows[i].closest ? rows[i].closest('.setting-menu') : null
         var pop = popoverOf(rows[i])
-        if (!inMenu && !(pop && isNew(pop))) continue
+        if (!pop) continue
+        var inMenu = rows[i].closest ? rows[i].closest('.setting-menu') : null
+        if (!inMenu && !isNew(pop)) continue
         var valueNode = rows[i].querySelector('.text-UIText3')
         if (!valueNode) continue
         var value = textOf(valueNode)

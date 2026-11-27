@@ -1433,6 +1433,17 @@ test('原本就开着的别的弹层里有一行长得像 Quality 的 menuitem�
   assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
 })
 
+test('.setting-menu 里的 Quality 行不在弹层（[role=dialog][class*=tux-popover]）里：不认（隐藏样式藏不住它、关闭等待也不等它）', async () => {
+  const page = makeQualityPage({ noPanel: true })
+  const row = new QualityFakeEl(page.env, 'div', { role: 'menuitem' }).add(
+    new QualityFakeEl(page.env, 'div', { class: 'text-inherit' }, 'Quality'),
+    new QualityFakeEl(page.env, 'div', { class: 'text-UIText3' }, '720p'),
+  )
+  page.body.add(new QualityFakeEl(page.env, 'div', { class: 'setting-menu' }).add(row))
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: false })
+  assert.equal(page.styles().length, 0)
+})
+
 test('常驻弹层里带 menuitemradio 也一样不计入（radios 同样只看新增的）', async () => {
   const page = makeQualityPage({ value: '360p' })
   addPersistentPopover(page, true)
