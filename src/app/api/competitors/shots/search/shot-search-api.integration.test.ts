@@ -10,6 +10,8 @@ import {
 import { SHOT_SEARCH_PAGE_SIZE, decodeCursor, encodeCursor } from '../../../../../lib/competitors/shotSearchQuery.ts'
 import { COMPETITORS_SCOPE, scopeAllows } from '../../../../../lib/auth/access-scope.ts'
 import { compare, evalExpr } from '../../../../../lib/competitors/postgrestOrFake.ts'
+import { liveSpansOf, type LiveSpan } from '../../../../../lib/competitors/liveSessions.ts'
+import { assignSessions } from '../../../../../lib/competitors/shotSessions.ts'
 
 // ============================================================
 // 覆盖范围：GET /api/competitors/shots/search 的服务与处理函数。
@@ -50,6 +52,8 @@ interface QueryLog {
   range: [number, number] | null
   orders: OrderSpec[]
   filters: string[]
+  /** 本条查询实际返回的行（失败时为 null）。 */
+  returned: Row[] | null
 }
 
 class FakeQuery implements PromiseLike<{ data: Row[] | null; error: { message: string } | null }> {
@@ -64,7 +68,7 @@ class FakeQuery implements PromiseLike<{ data: Row[] | null; error: { message: s
   constructor(rows: Row[], failure: string | null, table: string) {
     this.rows = rows
     this.failure = failure
-    this.log = { table, select: '', ors: [], limit: null, range: null, orders: this.orders, filters: [] }
+    this.log = { table, select: '', ors: [], limit: null, range: null, orders: this.orders, filters: [], returned: null }
   }
 
   select(cols: string) {
@@ -136,6 +140,7 @@ class FakeQuery implements PromiseLike<{ data: Row[] | null; error: { message: s
     })
     if (this.rangeArgs) out = out.slice(this.rangeArgs[0], this.rangeArgs[1] + 1)
     if (this.limitN !== null) out = out.slice(0, this.limitN)
+    this.log.returned = out
     return { data: out, error: null }
   }
 
@@ -434,7 +439,9 @@ test('不限主播：不查竞品表，也不加 competitor_id 过滤', async ()
 
 /** 一个主账号 + n 个子账号。 */
 function familyOf(n: number): { id: string; handle: string; display_name: string | null; parent_id: string | null; region: string | null }[] {
-  const rows = [{ id: PARENT, handle: 'p', display_name: null, parent_id: null, region: null }]
+  const rows: { id: string; handle: string; display_name: string | null; parent_id: string | null; region: string | null }[] = [
+    { id: PARENT, handle: 'p', display_name: null, parent_id: null, region: null },
+  ]
   for (let i = 0; i < n; i++) rows.push({ id: uid('cccccccc', i + 1), handle: `c${i}`, display_name: null, parent_id: PARENT, region: null })
   return rows
 }
@@ -566,7 +573,10 @@ test('竞品表查询失败（要展开主账号时）→ 500，不查截图', a
 })
 
 test('开播记录查询失败 → 500，不返回没带场次的半页', async () => {
-  const t = setup({ competitor_shots: [shot(1)], competitor_live_sessions: [] }, { failing: { competitor_live_sessions: 'boom' } })
+  const t = setup(
+    { competitor_shots: [shot(1, { stream_started_at: '2026-11-02T10:00:00+00:00' })], competitor_live_sessions: [] },
+    { failing: { competitor_live_sessions: 'boom' } },
+  )
   const r = await t.get()
   assert.equal(r.status, 500)
   assert.equal((r.body as { data: unknown }).data, null)
@@ -630,7 +640,81 @@ test('场次：命中导入场次的截图并入该场，带标题与点赞；�
   // 只取了本页涉及的竞品的场次
   const live = t.queries.filter((x) => x.table === 'competitor_live_sessions')
   assert.equal(live.length, 1)
-  assert.deepEqual(live[0].filters, ['competitor_id in 1'])
+  // 窗口由本页截图的自报开播时刻（10:00:20、2026-11-01 03:00:00 两张）定：起点 − 10 分钟 到 终点 + 10 分钟
+  assert.deepEqual(live[0].filters, ['competitor_id in 1', 'started_at <= 2026-11-02T10:10:20.000Z'])
+})
+
+test('场次只取与本页截图开播时刻窗口有交集的：边界上下各一条，归场结果与不设窗口时完全一致', async () => {
+  const sess = (id: string, cid: string, start: string, end: string | null) => ({
+    id,
+    competitor_id: cid,
+    started_at: start,
+    ended_at: end,
+    title: id,
+    likes: 1,
+  })
+  // PARENT 页上自报开播时刻 10:00:20 ~ 10:30:00 → 窗口 [09:50:20, 10:40:00]（两端各留 10 分钟容差）
+  // CHILD 页上自报开播时刻 10:00:20
+  const rows = [
+    shot(1, { competitor_id: PARENT, stream_started_at: '2026-11-02T10:00:20+00:00', captured_at: '2026-11-02T10:05:00+00:00' }),
+    shot(2, { competitor_id: PARENT, stream_started_at: '2026-11-02T10:30:00+00:00', captured_at: '2026-11-02T10:31:00+00:00' }),
+    shot(3, { competitor_id: CHILD, stream_started_at: '2026-11-02T10:00:20+00:00', captured_at: '2026-11-02T10:06:00+00:00' }),
+    shot(4, { competitor_id: LONE, stream_started_at: null, captured_at: null }),
+  ]
+  const sessions = [
+    sess('A-main', PARENT, '2026-11-02T10:00:00+00:00', '2026-11-02T12:00:00+00:00'),
+    // 开播正好在窗口上沿 10:40:00：被取回；且 10:30:00 的截图恰在其容差下沿内，会并进这一场
+    sess('B-upper-edge-in', PARENT, '2026-11-02T10:40:00+00:00', '2026-11-02T11:00:00+00:00'),
+    // 开播晚 1 秒：取不回，也确实归不进去（10:30:00 < 10:40:01 − 10 分钟）
+    sess('C-upper-edge-out', PARENT, '2026-11-02T10:40:01+00:00', '2026-11-02T11:30:00+00:00'),
+    // CHILD：下播正好等于最早的开播时刻 → 仍属该场（上沿含）
+    sess('D-ends-at-min', CHILD, '2026-11-02T08:00:00+00:00', '2026-11-02T10:00:20+00:00'),
+    // 下播比最早的开播时刻早 1 秒：归不进去
+    sess('E-ends-before-min', CHILD, '2026-11-02T08:00:00+00:00', '2026-11-02T10:00:19+00:00'),
+    // 下播早于窗口下沿（09:50:20）：取不回
+    sess('F-too-early', CHILD, '2026-11-02T07:00:00+00:00', '2026-11-02T09:50:19+00:00'),
+    // 没有下播时刻：当作未结束，取回（归场判据要求有下播，故不会并进去，结果与不设窗口一致）
+    sess('G-open-ended', PARENT, '2026-11-02T09:00:00+00:00', null),
+    // 窗口很久以后的、别的日子的场次
+    sess('H-next-day', PARENT, '2026-11-09T10:00:00+00:00', '2026-11-09T12:00:00+00:00'),
+  ]
+  const t = setup({ competitor_shots: rows, competitor_live_sessions: sessions })
+  const p = pageOf((await t.get()).body)
+
+  const liveQ = t.queries.filter((x) => x.table === 'competitor_live_sessions')
+  assert.equal(liveQ.length, 1)
+  assert.deepEqual(liveQ[0].filters, ['competitor_id in 3', 'started_at <= 2026-11-02T10:40:00.000Z'])
+  assert.deepEqual(liveQ[0].ors, ['ended_at.is.null,ended_at.gte."2026-11-02T09:50:20.000Z",started_at.gte."2026-11-02T09:50:20.000Z"'])
+  const fetched = (liveQ[0].returned ?? []).map((r) => r.title).sort()
+  assert.deepEqual(fetched, ['A-main', 'B-upper-edge-in', 'D-ends-at-min', 'E-ends-before-min', 'G-open-ended'])
+
+  // 等价性：同一页截图，拿「全部导入场次」不设窗口算出的归场，必须与服务按窗口取场次算出的逐张一致
+  const allSpans = new Map<string, LiveSpan[]>()
+  for (const cid of [PARENT, CHILD, LONE]) {
+    const own = sessions.filter((x) => x.competitor_id === cid && x.ended_at !== null) as { started_at: string; ended_at: string; likes: number; title: string }[]
+    allSpans.set(cid, liveSpansOf({ live_sessions: own, shots: null }).filter((s) => s.source === 'history'))
+  }
+  const unbounded = assignSessions(
+    p.shots.map(({ session_key: _k, ...rest }) => rest),
+    allSpans,
+  )
+  assert.deepEqual(p.shots.map((s) => s.session_key), unbounded.shots.map((s) => s.session_key))
+  assert.deepEqual(p.sessions, unbounded.sessions)
+
+  const byId = Object.fromEntries(p.shots.map((s) => [s.id, s.session_key]))
+  assert.equal(byId[uid('bbbbbbbb', 2)], `${PARENT}|2026-11-02T10:40:00.000Z`, '落在 B 的容差内')
+  assert.equal(byId[uid('bbbbbbbb', 1)], `${PARENT}|2026-11-02T10:00:00.000Z`)
+  assert.equal(byId[uid('bbbbbbbb', 3)], `${CHILD}|2026-11-02T08:00:00.000Z`, 'D 下播恰好等于开播时刻，仍并入')
+})
+
+test('本页没有任何截图带自报开播时刻：不查开播记录（没有可归的场次）', async () => {
+  const t = setup({
+    competitor_shots: [shot(1, { stream_started_at: null }), shot(2, { stream_started_at: 'garbage' })],
+    competitor_live_sessions: [],
+  })
+  const p = pageOf((await t.get()).body)
+  assert.equal(p.shots.length, 2)
+  assert.ok(!t.queries.some((x) => x.table === 'competitor_live_sessions'))
 })
 
 test('空结果：不查开播记录，sessions 为空，nextCursor 为 null', async () => {

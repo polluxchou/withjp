@@ -8,7 +8,7 @@ import { fetchAllRows } from '../supabase/fetchAll.ts'
 import { BOARD_SHOT_COLUMNS, LIVE_SESSION_COLUMNS, httpStatusForError } from './service.ts'
 import type { ServiceErrorCode, ServiceResult } from './service.ts'
 import { liveSpansOf, type LiveSpan } from './liveSessions.ts'
-import { assignSessions, type ShotSessionInfo } from './shotSessions.ts'
+import { assignSessions, sessionQueryWindow, type ShotSessionInfo } from './shotSessions.ts'
 import {
   SHOT_SEARCH_PAGE_SIZE,
   cursorFilter,
@@ -112,13 +112,24 @@ export function createShotSearchService(db: ShotSearchDb) {
     return checkExpanded(expandCompetitorIds(filters.competitorIds, rows, true))
   }
 
-  /** 本页涉及账号的导入场次，按账号分组；只取导入记录（source=history），不掺截图推断的场次。 */
-  async function loadHistorySpans(competitorIds: string[]): Promise<ServiceResult<Map<string, LiveSpan[]>>> {
+  /**
+   * 本页涉及账号的导入场次，按账号分组；只取导入记录（source=history），不掺截图推断的场次。
+   * 只取与本页截图自报开播时刻窗口有交集的（见 sessionQueryWindow）：开播 ≤ to，且 下播为空（视作未结束）
+   * 或 下播 ≥ from 或 开播 ≥ from（后一项兜住下播早于开播的脏行：liveSpansOf 会把下播夹到不早于开播）。
+   */
+  async function loadHistorySpans(
+    competitorIds: string[],
+    window: { from: string; to: string },
+  ): Promise<ServiceResult<Map<string, LiveSpan[]>>> {
+    // 时间戳含 `:` `.`，进 .or() 串要用双引号包住；值来自 toISOString()，字符集固定，不会逃出引号。
+    const overlapsFrom = `ended_at.is.null,ended_at.gte."${window.from}",started_at.gte."${window.from}"`
     const res = await fetchAllRows((from, to) =>
       db
         .from('competitor_live_sessions')
         .select(LIVE_SESSION_COLUMNS)
         .in('competitor_id', competitorIds)
+        .lte('started_at', window.to)
+        .or(overlapsFrom)
         .order('id', { ascending: true })
         .range(from, to),
     )
@@ -177,10 +188,16 @@ export function createShotSearchService(db: ShotSearchDb) {
     if (rows.length === 0) return ok({ shots: [], sessions: {}, nextCursor })
 
     const competitorIds = Array.from(new Set(rows.map((r) => r.competitor_id)))
-    const spans = await loadHistorySpans(competitorIds)
-    if (spans.error) return err('db_error', spans.error.message)
+    // 没有一张截图带自报开播时刻：没有可归的场次，省掉这条查询。
+    const window = sessionQueryWindow(rows)
+    let spanMap = new Map<string, LiveSpan[]>()
+    if (window !== null) {
+      const spans = await loadHistorySpans(competitorIds, window)
+      if (spans.error) return err('db_error', spans.error.message)
+      spanMap = spans.data
+    }
 
-    const assigned = assignSessions(rows, spans.data)
+    const assigned = assignSessions(rows, spanMap)
     return ok({ shots: assigned.shots, sessions: assigned.sessions, nextCursor })
   }
 

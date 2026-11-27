@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assignSessions } from './shotSessions.ts'
+import { assignSessions, sessionQueryWindow } from './shotSessions.ts'
 import type { LiveSpan } from './liveSessions.ts'
 
 const A = 'comp-a'
@@ -99,4 +99,18 @@ test('无 stream_started_at：键为 …|undated|<shot_on>，startedAt 为 null'
   assert.equal(info.endedAt, null)
   assert.equal(info.competitorId, A)
   assert.equal(info.likes, null)
+})
+
+test('sessionQueryWindow：最早 − 容差 到 最晚 + 容差；没有可解析的自报开播时刻 → null', () => {
+  assert.deepEqual(
+    sessionQueryWindow([
+      { stream_started_at: '2026-11-02T10:30:00+00:00' },
+      { stream_started_at: null },
+      { stream_started_at: 'garbage' },
+      { stream_started_at: '2026-11-02T10:00:20+00:00' },
+    ]),
+    { from: '2026-11-02T09:50:20.000Z', to: '2026-11-02T10:40:00.000Z' },
+  )
+  assert.equal(sessionQueryWindow([]), null)
+  assert.equal(sessionQueryWindow([{ stream_started_at: null }, { stream_started_at: 'x' }]), null)
 })
