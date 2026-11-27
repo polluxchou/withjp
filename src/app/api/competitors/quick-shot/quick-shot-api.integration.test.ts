@@ -171,8 +171,6 @@ test('正常上传 → 201，截图行与读数行字段都对', async () => {
     viewer_count: 99,
     captured_at: CAPTURED_ISO,
     created_by: 'user-1',
-    quality_tier: null,
-    quality_auto: null,
   }])
   assert.deepEqual(calls.readings[0].map((x) => [x.competitor_id, x.source, x.viewer_count]), [
     ['c-dear', 'current', 99],
@@ -445,12 +443,15 @@ test('带合法清晰度 → insertShot 收到档位与 auto', async () => {
   assert.equal(calls.shots[0].quality_auto, true)
 })
 
-test('不带清晰度字段（老扩展）→ 两列 null，照常 201', async () => {
+// 部署顺序加固：迁移还没跑时库里没有这两列，PostgREST 会拒掉带未知列的 insert。
+// 没读到档位就把两个键整个省掉（不是写 null），这样「先上线网页、后跑迁移」期间老扩展的上传也不会全挂。
+const QUALITY_KEYS = ['quality_tier', 'quality_auto']
+
+test('不带清晰度字段（老扩展）→ 插入的行里没有清晰度两个键，照常 201', async () => {
   const { deps, calls } = makeDeps()
   const r = await createQuickShotHandlers(deps).post(postReq(OK_FIELDS()))
   assert.equal(r.status, 201)
-  assert.equal(calls.shots[0].quality_tier, null)
-  assert.equal(calls.shots[0].quality_auto, null)
+  for (const k of QUALITY_KEYS) assert.equal(k in calls.shots[0], false, k)
 })
 
 test('quality_tier=1080p60 / 720p60 → 原样写入，不再被当成读不到', async () => {
@@ -470,8 +471,7 @@ test('quality_tier 格式不对（4k / auto / 720p 60 / 0p / 12345p）→ 两列
     assert.equal(r.status, 201, tier)
     assert.equal(calls.uploads, 1)
     assert.equal(calls.shots.length, 1)
-    assert.equal(calls.shots[0].quality_tier, null)
-    assert.equal(calls.shots[0].quality_auto, null)
+    for (const k of QUALITY_KEYS) assert.equal(k in calls.shots[0], false, `${tier}:${k}`)
   }
 })
 
@@ -483,10 +483,15 @@ test('档位合法但 quality_auto 乱写 → auto 为 null，档位保留，仍
   assert.equal(calls.shots[0].quality_auto, null)
 })
 
-test('只带 quality_auto、没有档位 → 两列 null，仍 201', async () => {
+test('只带 quality_auto、没有档位 → 清晰度两个键都省掉，仍 201', async () => {
   const { deps, calls } = makeDeps()
   const r = await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_auto: 'true' }))
   assert.equal(r.status, 201)
-  assert.equal(calls.shots[0].quality_tier, null)
-  assert.equal(calls.shots[0].quality_auto, null)
+  for (const k of QUALITY_KEYS) assert.equal(k in calls.shots[0], false, k)
+})
+
+test('读到档位 → 两个键都写（auto 读不出时写 null）', async () => {
+  const { deps, calls } = makeDeps()
+  await createQuickShotHandlers(deps).post(postReq({ ...OK_FIELDS(), quality_tier: '720p', quality_auto: 'maybe' }))
+  assert.equal('quality_tier' in calls.shots[0] && 'quality_auto' in calls.shots[0], true)
 })

@@ -65,6 +65,8 @@ function deps(): QuickShotDeps {
         const id = await findShot(row.created_by, row.competitor_id, row.captured_at)
         return id ? { id } : null
       }
+      // 只记错误码与信息（不含行内容）：线上排查「全部上传失败」时能一眼看到是缺列还是别的
+      if (error) console.error('[quick-shot] insertShot', error.code, error.message)
       return null
     },
     insertReadings: async (rows) => {

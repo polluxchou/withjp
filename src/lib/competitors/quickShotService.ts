@@ -25,9 +25,13 @@ export interface ShotRow {
   viewer_count: number | null
   captured_at: string
   created_by: string
-  /** 截图时直播间的清晰度档位；读不到 / 非法 / 老扩展没传一律 null，绝不因它拒绝上传。 */
-  quality_tier: QualityTier | null
-  quality_auto: boolean | null
+  /**
+   * 截图时直播间的清晰度档位。读不到 / 非法 / 老扩展没传时这两个键整个省掉（不写 null），
+   * 绝不因它拒绝上传：迁移还没跑时库里没有这两列，带上未知列的 insert 会被 PostgREST 整个拒掉；
+   * 省掉键，「先上线网页、后跑迁移」期间的上传（含老扩展）就照常能写。读到档位时两个键一起写。
+   */
+  quality_tier?: QualityTier | null
+  quality_auto?: boolean | null
 }
 
 export interface QuickShotDeps {
@@ -147,8 +151,7 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
         viewer_count: toViewerCount(viewerText),
         captured_at: capturedAtIso,
         created_by: user.id,
-        quality_tier: quality.tier,
-        quality_auto: quality.auto,
+        ...(quality.tier === null ? {} : { quality_tier: quality.tier, quality_auto: quality.auto }),
       })
       if (!shot) return fail(500, 'db_error')
       shotId = shot.id
