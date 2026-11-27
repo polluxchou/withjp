@@ -186,6 +186,14 @@ test('stashReading：档位不是字符串 → 当没读到；auto 不是布尔 
   assert.deepEqual(stashReading({ ...RAW, quality: { tier: '540p', auto: 'yes' } }).quality, { tier: '540p', auto: null })
 })
 
+test('stashReading：档位字符串不合格式（空串、空白、乱码）→ 整个 quality 为 null；合格的规范成小写去空白', () => {
+  for (const tier of ['', '   ', 'auto', '4k', 'abc', '720p 60', '0p', '12345p', 'toString']) {
+    assert.equal(stashReading({ ...RAW, quality: { tier, auto: true } }).quality, null, JSON.stringify(tier))
+  }
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: ' 720P60 ', auto: false } }).quality, { tier: '720p60', auto: false })
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: 'Original', auto: null } }).quality, { tier: 'original', auto: null })
+})
+
 test('stashReading：档位为 null 的清晰度整个存成 null（不留 auto: true 这种有标记没档位的残片）', () => {
   for (const auto of [true, false, null, undefined]) {
     assert.equal(stashReading({ ...RAW, quality: { tier: null, auto } }).quality, null)

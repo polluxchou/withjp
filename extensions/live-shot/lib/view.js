@@ -59,7 +59,7 @@ export function coLiveLine(status, coLive) {
 // 确认页上的清晰度一行：读到了写档位（自动档加 Auto），没读到写「未知」。只是提示，不拦上传。
 // 档位集合因直播间而异（720p、1080p60……），所以只认格式：original，或「高度p[帧率]」；
 // 与后台 parseQualityTier / DB check 同一个形状。非字符串（含 'toString' 这类原型键）一律当没读到。
-const QUALITY_TIER_RE = /^(?:original|\d{3,4}p(?:\d{2,3})?)$/
+export const QUALITY_TIER_RE = /^(?:original|\d{3,4}p(?:\d{2,3})?)$/
 
 // 读清晰度时播放器设置面板两轮离开都没收起（页内读数的 panelStuck）：面板仍被透明样式压着、照常截图，
 // 但提醒人看一眼缩略图里有没有面板。只认 true，别的值一律不提示

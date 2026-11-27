@@ -1,7 +1,8 @@
 // 本地暂存区的规则：上限、挤掉谁、何时过期、缩略图下的时间文字。纯函数，node 测试。
 // 存取在 stashDb.js（IndexedDB），这里不碰任何浏览器 API。
 // 一条暂存记录：{ id, handle, blob, reading: { capturedAt, viewer, viewerSource, coLive, coLiveStatus, quality }, partial }
-// quality = { tier: string, auto: boolean | null } | null，截图那一刻从播放器读到的清晰度；读不到（含档位为 null）为 null
+// quality = { tier: string, auto: boolean | null } | null，截图那一刻从播放器读到的清晰度；读不到（含档位为 null 或不合格式）为 null
+import { QUALITY_TIER_RE } from './view.js'
 
 export const STASH_MAX = 9
 // 后台只认 24 小时内的截图时刻，超了会悄悄改用服务器时间、归错日期。
@@ -20,14 +21,12 @@ function capturedAtOf(item) {
 }
 
 // 页内读数 → 暂存记录里的 reading（存进 IndexedDB 的就是它）。
-// quality 形状不对、或档位是 null（没读到档位，光有 auto 标记没有意义）一律当没读到（null）；
-// 这里不判断档位是否合法，那是后台的事
+// quality 形状不对、或档位是 null / 不合档位格式的字符串（空串、乱码；没读到档位，光有 auto 标记没有意义）
+// 一律当没读到（null）；合格的档位规范成小写、去首尾空白（与弹窗 qualityLine、后台 parseQualityTier 同一个形状）
 export function stashReading(reading) {
   const q = reading.quality
-  const quality =
-    q && typeof q === 'object' && !Array.isArray(q) && typeof q.tier === 'string'
-      ? { tier: q.tier, auto: typeof q.auto === 'boolean' ? q.auto : null }
-      : null
+  const tier = q && typeof q === 'object' && !Array.isArray(q) && typeof q.tier === 'string' ? q.tier.trim().toLowerCase() : ''
+  const quality = QUALITY_TIER_RE.test(tier) ? { tier, auto: typeof q.auto === 'boolean' ? q.auto : null } : null
   return {
     capturedAt: reading.capturedAt,
     viewer: reading.viewer || null,
