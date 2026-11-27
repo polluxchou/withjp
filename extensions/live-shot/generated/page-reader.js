@@ -518,10 +518,14 @@ export async function readLivePage(cfg) {
     function popoverOf(n) { return n && n.closest ? n.closest(POPOVER_SEL) : null }
     function isNew(p) { return preExisting.indexOf(p) < 0 }
     // Quality 行：必须在 POPOVER_SEL 弹层里（隐藏样式只藏得住、关闭等待只等得到这种弹层），并且这个弹层是设置面板
-    // （行在 .setting-menu 里）或悬停之后才出现的——页面上别的菜单里长得像的行不算；
-    // menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
+    // （行在 .setting-menu 里）或悬停之后才出现的——页面上别的菜单里长得像的行不算；menuitem 里有 .text-UIText3 值节点且值非空。
+    // 两遍找：
+    //   第一遍只认标签命中多语言词（LABEL_RE）的行——Orientation 之类别的设置行值也可能是 Auto，不能因为值长得像就被当成画质；
+    //   第一遍一行都没有（界面语言不在词表里）才走第二遍：值是档位/auto 格式的行，且整个面板里这样的行恰好一行才采信，
+    //   有两行以上就是有歧义，返回 null（不猜）
     function findRow() {
       var rows = doc.querySelectorAll('[role="menuitem"]') || []
+      var byValue = []
       for (var i = 0; i < rows.length; i++) {
         var pop = popoverOf(rows[i])
         if (!pop) continue
@@ -532,9 +536,10 @@ export async function readLivePage(cfg) {
         var value = textOf(valueNode)
         if (!value) continue
         var label = textOf(rows[i]).replace(value, '')
-        if (LABEL_RE.test(label) || parseTier(value) || isAuto(value)) return { row: rows[i], value: value }
+        if (LABEL_RE.test(label)) return { row: rows[i], value: value }
+        if (parseTier(value) || isAuto(value)) byValue.push({ row: rows[i], value: value })
       }
-      return null
+      return byValue.length === 1 ? byValue[0] : null
     }
     function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
     // 悬停之前就已经在页面上的弹层 / 单选项（别的功能的、常驻的）：只在本地数组里记着，不改页面 DOM、不打标记。
@@ -643,8 +648,13 @@ export async function readLivePage(cfg) {
       if (found) {
         claimOwn(found.row)
         var tier = parseTier(found.value)
+        // 第一层直接写成 Auto(<档位>)（与子菜单勾选项同一种写法）：不必再进子菜单
+        var firstAuto = tier ? null : AUTO_TIER_RE.exec(found.value)
+        var firstAutoTier = firstAuto ? parseTier(firstAuto[1]) : null
         if (tier) {
           result = { tier: tier, auto: false }
+        } else if (firstAutoTier) {
+          result = { tier: firstAutoTier, auto: true }
         } else if (isAuto(found.value)) {
           // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
           inner = found.row.matches && found.row.matches('[aria-haspopup]') ? found.row : found.row.querySelector('[aria-haspopup]')

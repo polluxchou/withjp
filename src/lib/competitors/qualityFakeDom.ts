@@ -226,6 +226,8 @@ export type QualityPageOpts = {
   checked?: string
   /** 行标签（界面语言） */
   label?: string
+  /** Orientation 行（在 Quality 行之前）右侧的值，如 'Auto'；缺省没有值节点（真实页面里这一行也可能带值） */
+  orientationValue?: string
   noGear?: boolean
   /** 悬停了也不出面板 */
   noPanel?: boolean
@@ -289,6 +291,8 @@ export function makeQualityPage(opts: QualityPageOpts = {}) {
 
   function buildPanel(): FakeEl {
     const orient = el('div', { role: 'menuitem' }, 'Orientation')
+    // 与 Quality 行同一形状：行右侧 .text-UIText3 里放当前值
+    if (opts.orientationValue !== undefined) orient.add(el('div', { class: 'box-border flex items-center text-UIText3' }).add(el('div', { class: 'mr-4 text-inherit flex items-center' }, opts.orientationValue)))
     // Quality 行：menuitem 本身不带 aria-haspopup，内层 div 才带（给整行分发悬停没用）
     const labelAndValue = [
       el('div', { class: 'box-border flex items-center' }).add(el('div', { class: 'text-inherit' }, opts.label ?? 'Quality')),

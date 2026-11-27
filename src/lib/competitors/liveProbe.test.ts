@@ -1013,6 +1013,49 @@ test('Auto：1080p60、全角括号、本地化的「自动」都认', async () 
   assert.deepEqual((await readQuality({ value: 'auto', checked: 'AUTO ( 360P )' })).result, { tier: '360p', auto: true })
 })
 
+test('Orientation 行先于 Quality 行且值也是 Auto：认 Quality 行（按标签），读到 360p / false', async () => {
+  const page = makeQualityPage({ value: '360p', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assertClean(page, before)
+  assert.equal(page.state.submenuOpen, false, 'Quality 行第一层就是 360p，不该去悬停 Orientation')
+})
+
+test('Orientation 与 Quality 都显示 Auto：悬停的是 Quality 行，子菜单 Auto(720p) → 720p / auto', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: true })
+  assertClean(page, before)
+})
+
+test('标签不在多语言表里、整个面板只有一行值是档位格式 → 兜底接受', async () => {
+  const page = makeQualityPage({ value: '540p', label: 'Kalite' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '540p', auto: false })
+  assertClean(page, before)
+})
+
+test('标签对不上且有两行值都是档位/Auto 格式 → null，不猜（读完照样收干净）', async () => {
+  const page = makeQualityPage({ value: '360p', label: 'Kalite', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assertClean(page, before)
+})
+
+test('第一层直接写 Auto(360p)：不进子菜单，直接 { 360p, auto: true }（含全角括号、本地化 auto）', async () => {
+  for (const [value, label, tier] of [['Auto(360p)', 'Quality', '360p'], ['Auto（540p）', 'Quality', '540p'], ['自动(720p)', '画质', '720p'], ['AUTO ( 1080P60 )', 'Quality', '1080p60']] as const) {
+    const page = makeQualityPage({ value, label, noSubmenu: true })
+    const before = page.doc.activeElement
+    assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier, auto: true }, value)
+    assertClean(page, before)
+    assert.equal(page.state.submenuOpen, false, '第一层已经读到，不必悬停 Quality 行')
+  }
+})
+
+test('第一层 Auto(abc)（括号里不是档位）仍走子菜单：子菜单给出 Auto(720p) 就读到 720p', async () => {
+  assert.deepEqual((await readQuality({ value: 'Auto(abc)', checked: 'Auto(720p)' })).result, { tier: '720p', auto: true })
+})
+
 test('Auto 但括号里没档位 → null（不猜）', async () => {
   for (const checked of ['Auto', 'Auto()', 'Auto(abc)', 'Auto(4k)']) {
     const page = makeQualityPage({ value: 'Auto', checked })
