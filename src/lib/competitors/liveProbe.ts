@@ -603,7 +603,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
   // 只能在真实直播间里判断（见 docs/competitors.md §12.1 的真机核对清单），单测判断不了
   var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
   var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
-  // 重试离开时在页面左上角 (0,0) 发一次指针移动：floating-ui 这类弹层在 document 上听 mousemove 判断指针是否已离开
+  // 重试离开时往页面 body 发一次指针移动（不带坐标 = 默认 (0,0)，页面左上角）：floating-ui 这类弹层在 document 上听 mousemove 判断指针是否已离开
   var MOVE_AWAY = [['pointermove', true], ['mousemove', true]]
 
   function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
@@ -638,36 +638,24 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       }
       return null
     }
-    // 目标矩形的中心（视口坐标）；拿不到就是 null，事件就不带坐标
-    function centre(t) {
-      try {
-        if (t && typeof t.getBoundingClientRect === 'function') {
-          var r = t.getBoundingClientRect()
-          var x = (r.left !== undefined ? r.left : r.x) + r.width / 2
-          var y = (r.top !== undefined ? r.top : r.y) + r.height / 2
-          if (isFinite(x) && isFinite(y)) return { x: x, y: y }
-        }
-      } catch (e) {}
-      return null
-    }
-    // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
-    // pointerType: mouse、button: 0（主键、未按下）、clientX/Y 取目标中心（at 给了就用 at），尽量像真鼠标。
+    // 事件形状就是真实直播间核对时用的那一种（quality-recon.md 2.7 / 2.8：展开、收回、不闪都在这个形状下验证过）：
+    // 只有 bubbles（over/out/move 冒泡，enter/leave 不冒泡）、cancelable（与 bubbles 相同）、composed；
+    // 不带 view、pointerType、button，也不带坐标（clientX/Y 取默认 0）。刻意不带坐标：离开事件若带着齿轮中心的坐标，
+    // floating-ui safePolygon 一类的逻辑会认为指针还在参照元素里、面板不关；悬停时的 mousemove 带上播放器内的坐标
+    // 也可能唤出底部控制栏。没验证过的形状不用。
     // 每个事件各自 try：某一种事件构造器抛错，不能让同一目标后面的事件也发不出去
-    function fire(target, seq, at) {
-      var pt = at || centre(target)
+    function fire(target, seq) {
       for (var i = 0; i < seq.length; i++) {
         try {
           var name = seq[i][0], bubbles = seq[i][1]
           var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
-          var init = { bubbles: bubbles, cancelable: bubbles, composed: true, pointerType: 'mouse', button: 0 }
-          if (pt) { init.clientX = pt.x; init.clientY = pt.y }
-          target.dispatchEvent(new Ctor(name, init))
+          target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
         } catch (e) {}
       }
     }
     // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
-    function fireAll(targets, seq, at) {
-      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq, at) } catch (e) {} } }
+    function fireAll(targets, seq) {
+      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq) } catch (e) {} } }
     }
     // 齿轮：页面上只有一个就是它。PK / 连麦布局可能有多个：优先 [data-e2e="player-settings"] 里的，
     // 再从主 video（第一个 <video>）往上找，最先包住某个齿轮的那一层里的那个；都对不上就退回第一个
@@ -842,7 +830,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
           if (!gone) {
             fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
             fireAll(targets, LEAVE)
-            fireAll([doc.body || doc.documentElement], MOVE_AWAY, { x: 0, y: 0 })
+            fireAll([doc.body || doc.documentElement], MOVE_AWAY)
             gone = await waitGone(settle, RETRY_LEAVE_MS)
           }
           if (!gone) stuck = true

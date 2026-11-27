@@ -1091,28 +1091,26 @@ test('事件序列：悬停 5 个、离开 4 个，冒泡/不冒泡与原生一�
   }
 })
 
-test('事件带 pointerType: mouse、button: 0；目标有 getBoundingClientRect 时坐标取它的中心，没有就不带坐标', async () => {
-  const page = makeQualityPage({ value: '360p' })
-  await qualityFactory(page.win, page.doc)()
-  for (const e of page.env.log) {
-    assert.equal(e.init.pointerType, 'mouse', e.type)
-    assert.equal(e.init.button, 0, e.type)
-  }
-  for (const e of page.env.log.filter((x) => x.target === 'control-setting')) {
-    assert.equal(e.init.clientX, 860 + 12)
-    assert.equal(e.init.clientY, 820 + 12)
-  }
-  for (const e of page.env.log.filter((x) => x.target === 'player-settings')) {
-    assert.ok(!('clientX' in e.init) && !('clientY' in e.init), '没有矩形就不编坐标')
+test('事件形状与真实直播间核对时一致：不带 pointerType / button / 坐标（悬停与离开都一样）', async () => {
+  for (const opts of [{ value: '360p' }, { value: 'Auto', checked: 'Auto(720p)' }, { value: '720p', stickyLeaves: 1 }] as QualityPageOpts[]) {
+    const page = makeQualityPage(opts)
+    await qualityFactory(page.win, page.doc)()
+    assert.ok(page.env.log.length > 0)
+    for (const e of page.env.log) {
+      assert.deepEqual(Object.keys(e.init).sort(), ['bubbles', 'cancelable', 'composed'], `${e.type} → ${e.target}`)
+    }
   }
 })
 
-test('重试离开时页面上的那次指针移动落在左上角 (0,0)', async () => {
+test('重试离开时往 body 发的指针移动：pointermove + mousemove，冒泡，不带坐标（默认落在左上角 (0,0)）', async () => {
   const page = makeQualityPage({ value: '720p', stickyLeaves: 1 })
   await qualityFactory(page.win, page.doc)()
   const moves = page.env.log.filter((e) => e.target === 'body')
-  assert.equal(moves.length, 2)
-  for (const e of moves) assert.deepEqual([e.init.clientX, e.init.clientY], [0, 0])
+  assert.deepEqual(moves.map((e) => e.type), ['pointermove', 'mousemove'])
+  for (const e of moves) {
+    assert.equal(e.init.bubbles, true)
+    assert.ok(!('clientX' in e.init) && !('clientY' in e.init))
+  }
 })
 
 test('某一种事件构造器抛错（比如没有 PointerEvent）：同一目标的其它事件照发，照样读到', async () => {
@@ -1127,10 +1125,12 @@ test('某一种事件构造器抛错（比如没有 PointerEvent）：同一目�
 
 test('页面上有两个齿轮（PK / 连麦布局）：选主 video 所在播放器里的那个，另一个不碰', async () => {
   const page = makeQualityPage({ value: '360p', secondGear: true })
+  let otherHits = 0
+  page.otherGear.on(['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove', 'pointerout', 'pointerleave', 'mouseout', 'mouseleave'], () => { otherHits++ })
   const before = page.doc.activeElement
   assert.equal(page.doc.querySelector('[data-e2e="control-setting"]'), page.otherGear, '前置：DOM 顺序第一个是另一个齿轮')
   assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
-  assert.ok(!page.env.log.some((e) => e.target === 'control-setting' && e.init.clientX === undefined), '发给的是有矩形的主齿轮')
+  assert.equal(otherHits, 0, '另一个齿轮一个事件都没收到')
   assertClean(page, before)
   // 没有 video 可比：退回第一个
   const p2 = makeQualityPage({ value: '360p', secondGear: true })
