@@ -14,7 +14,7 @@
 
 - 清晰度只读播放器画质菜单；**读不到存空，显示「未知」；禁止用视频高度、截图像素推断**。
 - 读取不得让观看者察觉：不闪屏、不改画质选择、不抢焦点；读不出来不得让整次上传失败。
-- 档位只有四个：`original` / `720p` / `540p` / `360p`；Auto 模式存它当时落到的那一档，`quality_auto=true`。
+- 档位只认格式、不做枚举：`original` 或 `NNNp[FF]`（高度 + 可选帧率，如 `720p`、`1080p60`；与迁移里的 check 约束同一个正则）；Auto 模式存它当时落到的那一档，`quality_auto=true`。
 - 迁移只能在 Supabase 面板手动跑；用 `npm run migrations:stamp` 登记，`npm run gen:types` 重生类型（连不上库时手改 `src/lib/supabase/database.types.ts` 的 `competitor_shots` Row/Insert/Update 并在提交说明里写明）。
 - 文案 zh / en / ja 三语齐全（`messages/{zh,en,ja}.json` 的 `competitors` 命名空间）；过 `npm run test:copy`（i18n、无裸汉字、样式令牌、lint 零警告）。
 - 新增的 `*.test.ts` 必须追加进 `package.json` 的 `test` 脚本文件清单，否则不会被跑。
@@ -26,7 +26,7 @@
 ## Review Focus
 
 1. 老版本扩展不传清晰度字段 → 上传照常成功，两列为空（Task 4 测试）。
-2. 传来不在四档内的 `quality_tier`，或 `quality_auto` 不是布尔 → 只丢清晰度，其余照常成功（Task 2、4 测试）。
+2. 传来格式不符（既不是 `original` 也不是 `NNNp[FF]`）的 `quality_tier`，或 `quality_auto` 不是布尔 → 只丢清晰度，其余照常成功（Task 2、4 测试）。
 3. 同一天有多张截图、含 `captured_at` 为空的手动上传、含 `shot_on` 为空的截图时，游标分页不漏不重（Task 5 测试）。
 4. 一场直播的截图跨页 → 客户端合并成一个分组，标题行不重复（Task 7 测试）。
 5. 受限账号（`competitors` 范围）能打开页面、调用检索接口；未登录返回 401（Task 6 测试）。
@@ -82,15 +82,15 @@ git commit -m "docs(competitors): 直播间画质菜单读取核对结论"
 
 **Interfaces:**
 - Produces（`quality.ts`）：
-  - `QUALITY_TIERS = ['original','720p','540p','360p'] as const`；`type QualityTier`
-  - `parseQualityTier(raw: unknown): QualityTier | null`（只认四档，大小写与首尾空白规范化，其余 null）
+  - `type QualityTier = string`（已通过格式校验的档位文字）；`KNOWN_QUALITY_TIERS`（筛选项里常驻的已知档位，仅作展示用，不做白名单）；`compareQualityTier`（original 最前，其余按高度降序、同高度带帧率在前）
+  - `parseQualityTier(raw: unknown): QualityTier | null`（只认 `original` 与 `NNNp[FF]` 格式，大小写与首尾空白规范化，其余 null）
   - `parseQualityAuto(raw: unknown): boolean | null`（认 `true/false` 与 `'true'/'false'/'1'/'0'`）
   - `parseShotQuality(tier: unknown, auto: unknown): { tier: QualityTier | null; auto: boolean | null }`（tier 为 null 时 auto 一并置 null）
-  - `qualityLabelKey(tier: QualityTier | null): 'qualityOriginal' | 'quality720' | 'quality540' | 'quality360' | 'qualityUnknown'`
+  - `qualityLabelKey(tier: QualityTier | null | undefined): 'qualityOriginal' | 'qualityUnknown' | null`（只有 original 与未知有专用文案，其余档位直接显示档位文字）
 
-- [ ] **Step 1: 写失败测试** `quality.test.ts`：`parseQualityTier('720P ')==='720p'`、`'1080p'→null`、`undefined→null`；`parseQualityAuto('1')===true`、`'yes'→null`；`parseShotQuality('bogus', true)` → `{tier:null,auto:null}`；`qualityLabelKey(null)==='qualityUnknown'`。
+- [ ] **Step 1: 写失败测试** `quality.test.ts`：`parseQualityTier('720P ')==='720p'`、`'1080p60'==='1080p60'`、`'auto'→null`、`undefined→null`；`parseQualityAuto('1')===true`、`'yes'→null`；`parseShotQuality('bogus', true)` → `{tier:null,auto:null}`；`qualityLabelKey(null)==='qualityUnknown'`。
 - [ ] **Step 2:** 运行 `node --test --experimental-strip-types src/lib/competitors/quality.test.ts`，预期失败。
-- [ ] **Step 3:** 实现 `quality.ts`；写迁移：`alter table competitor_shots add column quality_tier text check (quality_tier in ('original','720p','540p','360p')), add column quality_auto boolean;`（可重复执行：用 `if not exists`）；更新类型文件。
+- [ ] **Step 3:** 实现 `quality.ts`；写迁移：`alter table competitor_shots add column quality_tier text check (quality_tier ~ '^(original|[0-9]{3,4}p([0-9]{2,3})?)$'), add column quality_auto boolean;`（可重复执行：用 `if not exists`）；更新类型文件。
 - [ ] **Step 4:** 把 `quality.test.ts` 追加进 `package.json` 的 `test` 清单；运行 `npm test` 与 `npm run test:migrations`，预期通过。
 - [ ] **Step 5: Commit** `feat(competitors): 截图加清晰度两列与解析函数`
 
@@ -102,7 +102,7 @@ git commit -m "docs(competitors): 直播间画质菜单读取核对结论"
 
 **Interfaces:**
 - Consumes: Task 1 结论文档里的选择器与读法。
-- Produces: 读数新增 `quality: { tier: string | null; auto: boolean | null } | null`，`tier` 取值已规范为四档之一或 null（规范化在页面函数里用与 `parseQualityTier` 同一套规则，不在扩展里另写判据）；读不到整个对象给 `null`；读取过程抛错也不得让整个读数失败（单独 try，失败即 `null`）。
+- Produces: 读数新增 `quality: { tier: string | null; auto: boolean | null } | null`，`tier` 取值已规范为 `original` 或 `NNNp[FF]` 格式的档位文字，或 null（规范化在页面函数里用与 `parseQualityTier` 同一套规则，不在扩展里另写判据）；读不到整个对象给 `null`；读取过程抛错也不得让整个读数失败（单独 try，失败即 `null`）。
 
 - [ ] **Step 1: 写失败测试**：用 Task 1 的 fixture 内容造假 DOM，断言：关闭态（或结论文档约定的读法）读到 `{tier:'720p',auto:true}`（对应 `Auto(720p)`）；手选 540p 读到 `{tier:'540p',auto:false}`；Original 读到 `{tier:'original',auto:false}`；菜单读不到返回 `quality: null` 而 `viewer`、`clip` 等其它字段仍正常。
 - [ ] **Step 2:** 运行 `node --test --experimental-strip-types src/lib/competitors/pageReader.test.ts`，预期新增用例失败。
@@ -185,13 +185,13 @@ git commit -m "docs(competitors): 直播间画质菜单读取核对结论"
 - Consumes: `ShotSearchPage`、`SearchShot`、`ShotSessionInfo`（Task 6）；`QualityTier`、`qualityLabelKey`（Task 2）。
 - Produces（`shotLibraryGroups.ts`）：
   - `interface ShotGroup { key: string; competitorId: string; startedAt: string | null; info: ShotSessionInfo | null; shots: SearchShot[]; tiers: QualityTier[]; hasUnknown: boolean }`
-  - `mergePage(groups: ShotGroup[], page: ShotSearchPage): ShotGroup[]`：同一 `session_key` 并入已有分组（不重复建分组、不重复同一张 `id`）；`tiers` 为出现过的全部档位，顺序固定为 original、720p、540p、360p；分组顺序按开播时刻倒序，无开播时刻的（未归场次）按其 `shot_on` 倒序排在对应日期位置、不报错。
+  - `mergePage(groups: ShotGroup[], page: ShotSearchPage): ShotGroup[]`：同一 `session_key` 并入已有分组（不重复建分组、不重复同一张 `id`）；`tiers` 为出现过的全部档位，按 `compareQualityTier` 排序（original 在前，其余自高到低，如 1080p60、720p60、720p）；分组顺序按开播时刻倒序，无开播时刻的（未归场次）按其 `shot_on` 倒序排在对应日期位置、不报错。
   - `QualityBadge({ tier }: { tier: QualityTier | null })`
 
-- [ ] **Step 1: 写失败测试** `shotLibraryGroups.test.ts`：两页里同一场的图（同一 `session_key`）合并成一个分组且分组数不变；同一 `id` 重复出现只保留一张；混有 720p 与 540p 的分组 `tiers===['720p','540p']`；有 `quality_tier` 为 null 的图时 `hasUnknown===true`；未归场次键的图按 `shot_on` 归组。
+- [ ] **Step 1: 写失败测试** `shotLibraryGroups.test.ts`：两页里同一场的图（同一 `session_key`）合并成一个分组且分组数不变；同一 `id` 重复出现只保留一张；混有 720p 与 540p 的分组 `tiers===['720p','540p']`（按 `compareQualityTier` 排序）；有 `quality_tier` 为 null 的图时 `hasUnknown===true`；未归场次键的图按 `shot_on` 归组。
 - [ ] **Step 2:** 运行该测试，预期失败。
-- [ ] **Step 3:** 实现 `mergePage`；页面 `page.tsx`（服务端：`authGuard` 同首页、取 `listCompetitorOptions`，把选项传给客户端）；`ShotLibraryView`：筛选状态读写 URL 参数（与 Task 5 同名），**首次进入且 URL 没带日期时，把 `from/to` 设成最近 30 天写进 URL**；用 `IntersectionObserver` 触底加载下一页，空态、加载失败重试；分组标题行显示主播名、开播时间（`regionTimeZone(c.region, 界面时区)`）、时长/点赞（有则显示）、`tiers` 列表（有 `hasUnknown` 追加「未知」）；缩略图右上角 `QualityBadge`；点缩略图打开 `ShotLightbox`，用法照 `ShotAlbum.tsx`。`ShotFilterBar`：主账号/子账号可搜索多选、「含关联主播」开关（默认开）、日期范围、清晰度多选（四档 + 未知）、「清除日期」。
-- [ ] **Step 4:** 补齐三语文案（tab 名、筛选标签、空态、重试、四档名与「未知」、未归场次）；追加测试进清单；运行 `npm test`、`npm run test:copy`、`npm run build`，预期通过。
+- [ ] **Step 3:** 实现 `mergePage`；页面 `page.tsx`（服务端：`authGuard` 同首页、取 `listCompetitorOptions`，把选项传给客户端）；`ShotLibraryView`：筛选状态读写 URL 参数（与 Task 5 同名），**首次进入且 URL 没带日期时，把 `from/to` 设成最近 30 天写进 URL**；用 `IntersectionObserver` 触底加载下一页，空态、加载失败重试；分组标题行显示主播名、开播时间（`regionTimeZone(c.region, 界面时区)`）、时长/点赞（有则显示）、`tiers` 列表（有 `hasUnknown` 追加「未知」）；缩略图右上角 `QualityBadge`；点缩略图打开 `ShotLightbox`，用法照 `ShotAlbum.tsx`。`ShotFilterBar`：主账号/子账号可搜索多选、「含关联主播」开关（默认开）、日期范围、清晰度多选（常驻已知档位 + 读到过的其它档位 + 未知）、「清除日期」。
+- [ ] **Step 4:** 补齐三语文案（tab 名、筛选标签、空态、重试、original 与「未知」的名称、未归场次）；追加测试进清单；运行 `npm test`、`npm run test:copy`、`npm run build`，预期通过。
 - [ ] **Step 5:** 浏览器里手动验证：`npm run dev` 打开 `/competitors/shots`，选一个有子账号的主账号查历史、切换清晰度筛选、滚动到下一页、点开灯箱看清晰度，用一个受限账号登录确认能进入；窗口缩到手机宽度检查不横向滚动。
 - [ ] **Step 6: Commit** `feat(competitors): 截图库页面`
 
