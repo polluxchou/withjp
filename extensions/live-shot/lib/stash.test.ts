@@ -184,5 +184,13 @@ test('stashReading：没读到清晰度（缺失 / null / 形状不对）→ qua
 test('stashReading：档位不是字符串 → 当没读到；auto 不是布尔 → null', () => {
   assert.deepEqual(stashReading({ ...RAW, quality: { tier: 720, auto: true } }).quality, null)
   assert.deepEqual(stashReading({ ...RAW, quality: { tier: '540p', auto: 'yes' } }).quality, { tier: '540p', auto: null })
-  assert.deepEqual(stashReading({ ...RAW, quality: { tier: null, auto: null } }).quality, { tier: null, auto: null })
+})
+
+test('stashReading：档位为 null 的清晰度整个存成 null（不留 auto: true 这种有标记没档位的残片）', () => {
+  for (const auto of [true, false, null, undefined]) {
+    assert.equal(stashReading({ ...RAW, quality: { tier: null, auto } }).quality, null)
+    assert.equal(roundTrip(stashReading({ ...RAW, quality: { tier: null, auto } })).quality, null)
+  }
+  assert.equal(stashReading({ ...RAW, quality: { auto: true } }).quality, null, '连 tier 键都没有')
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: '720p', auto: true } }).quality, { tier: '720p', auto: true }, '有档位照旧')
 })
