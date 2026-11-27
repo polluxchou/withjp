@@ -535,3 +535,148 @@ export const CLIP_FACTORY_SRC = `function (win, doc, opts) {
 export function clipSource(): string {
   return `(${CLIP_FACTORY_SRC})(window, document)`
 }
+
+/**
+ * 画质读取的等待预算（毫秒）。读不到时整个读取的总时长上界 = QUALITY_READ_MAX_MS，
+ * popup 不会因为它被卡住超过这个数。轮询用迭代次数计时（不依赖 Date.now），测试用假 setTimeout 就能验。
+ */
+export const QUALITY_WAIT = {
+  /** 轮询间隔 */
+  pollMs: 50,
+  /** 悬停齿轮后，等设置面板里出现 Quality 行 */
+  panelMs: 1000,
+  /** 悬停 Quality 行后，等子菜单出现被勾选项 */
+  submenuMs: 1000,
+  /** 分发离开事件后，等面板与子菜单自己关闭 */
+  leaveMs: 1500,
+} as const
+
+export const QUALITY_READ_MAX_MS = QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs
+
+/** 读取期间注入的样式：弹层透明、不接收指针、没有过渡动画，观看的人看不到任何闪动。 */
+export const QUALITY_HIDE_CSS = '[role="dialog"][class*="tux-popover"]{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}'
+
+/**
+ * 页内画质读取的工厂函数源码：`function (win, doc)` 返回 **async** 读取函数，
+ * 读取函数返回 `{ tier, auto } | null`。规格见 docs/superpowers/specs/2026-11-26-quality-recon.md「读取算法」。
+ *
+ * 只发悬停/离开事件：不点击任何菜单项、不点齿轮、不调用 focus、不碰 video。
+ * 事件不传 view（隔离世界的 window 与页面世界不是同一个对象）。
+ * 档位判据与 quality.ts 的 parseQualityTier 同一规则，在这里内联（字符串内零 import）。
+ * 任何一步失败（找不到齿轮、面板/子菜单没出现、括号里没档位、抛错）都是 null。
+ */
+export const QUALITY_FACTORY_SRC = `function (win, doc) {
+  var POLL_MS = ${QUALITY_WAIT.pollMs}
+  var PANEL_MS = ${QUALITY_WAIT.panelMs}
+  var SUBMENU_MS = ${QUALITY_WAIT.submenuMs}
+  var LEAVE_MS = ${QUALITY_WAIT.leaveMs}
+  var HIDE_CSS = ${JSON.stringify(QUALITY_HIDE_CSS)}
+  // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
+  var TIER_RE = /^(?:original|(\\d{3,4})p(\\d{2,3})?)$/
+  var LABEL_RE = /quality|画质|畫質|画質|清晰度/i
+  var AUTO_RE = /^(?:auto|自动|自動|オート)/i
+  var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\\s*[（(]\\s*([^）)]*?)\\s*[）)]$/i
+  var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
+  var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
+
+  function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
+  function parseTier(raw) {
+    var v = String(raw || '').trim().toLowerCase()
+    return TIER_RE.test(v) ? v : null
+  }
+  function isAuto(raw) { return AUTO_RE.test(String(raw || '').trim()) }
+  function sleep(ms) { return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
+  // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次，最多 maxMs
+  async function waitFor(fn, maxMs) {
+    var v = fn()
+    if (v) return v
+    for (var t = 0; t < maxMs; t += POLL_MS) {
+      await sleep(POLL_MS)
+      v = fn()
+      if (v) return v
+    }
+    return null
+  }
+  // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
+  function fire(target, seq) {
+    for (var i = 0; i < seq.length; i++) {
+      var name = seq[i][0], bubbles = seq[i][1]
+      var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
+      target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
+    }
+  }
+  function fireAll(targets, seq) {
+    for (var i = 0; i < targets.length; i++) { try { fire(targets[i], seq) } catch (e) {} }
+  }
+  // Quality 行：menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
+  function findRow() {
+    var rows = doc.querySelectorAll('[role="menuitem"]') || []
+    for (var i = 0; i < rows.length; i++) {
+      var valueNode = rows[i].querySelector('.text-UIText3')
+      if (!valueNode) continue
+      var value = textOf(valueNode)
+      if (!value) continue
+      var label = textOf(rows[i]).replace(value, '')
+      if (LABEL_RE.test(label) || parseTier(value) || isAuto(value)) return { row: rows[i], value: value }
+    }
+    return null
+  }
+  function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
+  function checkedRadio() {
+    var rs = radios()
+    for (var i = 0; i < rs.length; i++) {
+      if (rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true') return rs[i]
+    }
+    return null
+  }
+
+  return async function readQuality() {
+    // 没有齿轮就什么都不碰：连样式都不注入
+    var gear = doc.querySelector('[data-e2e="control-setting"]') || doc.querySelector('[data-e2e="player-settings"]')
+    if (!gear) return null
+    var targets = [gear]
+    var anc = gear.closest ? gear.closest('[data-e2e="player-settings"]') : null
+    if (anc && anc !== gear) targets.push(anc)
+    var style = null
+    var inner = null
+    var hovered = false
+    var result = null
+    try {
+      style = doc.createElement('style')
+      style.textContent = HIDE_CSS
+      ;(doc.head || doc.documentElement).appendChild(style)
+      hovered = true
+      fireAll(targets, HOVER)
+      var found = await waitFor(findRow, PANEL_MS)
+      if (found) {
+        var tier = parseTier(found.value)
+        if (tier) {
+          result = { tier: tier, auto: false }
+        } else if (isAuto(found.value)) {
+          // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
+          inner = found.row.querySelector('[aria-haspopup]')
+          if (inner) {
+            fire(inner, HOVER)
+            var checked = await waitFor(checkedRadio, SUBMENU_MS)
+            var m = checked ? AUTO_TIER_RE.exec(textOf(checked)) : null
+            var t2 = m ? parseTier(m[1]) : null
+            result = t2 ? { tier: t2, auto: true } : null
+          }
+        }
+      }
+    } catch (e) {
+      result = null
+    } finally {
+      // 无论如何：分发离开事件、等面板关掉（样式还在，关的过程中也看不见）、撤样式
+      try {
+        if (hovered) {
+          if (inner) { try { fire(inner, LEAVE) } catch (e1) {} }
+          fireAll(targets, LEAVE)
+          await waitFor(function () { return !findRow() && !radios().length }, LEAVE_MS)
+        }
+      } catch (e2) {}
+      try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
+    }
+    return result
+  }
+}`

@@ -52,8 +52,8 @@ export const PROBE_CONFIG = {
 
 // chrome.scripting.executeScript 会把这个函数序列化后注入页面，所以它必须自包含。
 // 必须在 ISOLATED world 执行（executeScript 默认即是），不要改成 MAIN。
-export function readLivePage(cfg) {
-  return (function (win, doc, cfg) {
+export async function readLivePage(cfg) {
+  return (async function (win, doc, cfg) {
   var probeFactory = function (win, doc, cfg) {
   // 复用判据带上配置本身，不只看 version。改了选择器却忘了改版本号的话，页面里
   // 那个旧探针会被"复用"、静默沿用旧配置 —— 2026-09-16 真机运行就栽在这：
@@ -418,6 +418,121 @@ export function readLivePage(cfg) {
     clip: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
   }
 }
+  var qualityFactory = function (win, doc) {
+  var POLL_MS = 50
+  var PANEL_MS = 1000
+  var SUBMENU_MS = 1000
+  var LEAVE_MS = 1500
+  var HIDE_CSS = "[role=\"dialog\"][class*=\"tux-popover\"]{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}"
+  // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
+  var TIER_RE = /^(?:original|(\d{3,4})p(\d{2,3})?)$/
+  var LABEL_RE = /quality|画质|畫質|画質|清晰度/i
+  var AUTO_RE = /^(?:auto|自动|自動|オート)/i
+  var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\s*[（(]\s*([^）)]*?)\s*[）)]$/i
+  var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
+  var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
+
+  function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
+  function parseTier(raw) {
+    var v = String(raw || '').trim().toLowerCase()
+    return TIER_RE.test(v) ? v : null
+  }
+  function isAuto(raw) { return AUTO_RE.test(String(raw || '').trim()) }
+  function sleep(ms) { return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
+  // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次，最多 maxMs
+  async function waitFor(fn, maxMs) {
+    var v = fn()
+    if (v) return v
+    for (var t = 0; t < maxMs; t += POLL_MS) {
+      await sleep(POLL_MS)
+      v = fn()
+      if (v) return v
+    }
+    return null
+  }
+  // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
+  function fire(target, seq) {
+    for (var i = 0; i < seq.length; i++) {
+      var name = seq[i][0], bubbles = seq[i][1]
+      var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
+      target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
+    }
+  }
+  function fireAll(targets, seq) {
+    for (var i = 0; i < targets.length; i++) { try { fire(targets[i], seq) } catch (e) {} }
+  }
+  // Quality 行：menuitem 里有 .text-UIText3 值节点且值非空，并且（标签命中多语言词，或值本身是档位/auto 格式）
+  function findRow() {
+    var rows = doc.querySelectorAll('[role="menuitem"]') || []
+    for (var i = 0; i < rows.length; i++) {
+      var valueNode = rows[i].querySelector('.text-UIText3')
+      if (!valueNode) continue
+      var value = textOf(valueNode)
+      if (!value) continue
+      var label = textOf(rows[i]).replace(value, '')
+      if (LABEL_RE.test(label) || parseTier(value) || isAuto(value)) return { row: rows[i], value: value }
+    }
+    return null
+  }
+  function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
+  function checkedRadio() {
+    var rs = radios()
+    for (var i = 0; i < rs.length; i++) {
+      if (rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true') return rs[i]
+    }
+    return null
+  }
+
+  return async function readQuality() {
+    // 没有齿轮就什么都不碰：连样式都不注入
+    var gear = doc.querySelector('[data-e2e="control-setting"]') || doc.querySelector('[data-e2e="player-settings"]')
+    if (!gear) return null
+    var targets = [gear]
+    var anc = gear.closest ? gear.closest('[data-e2e="player-settings"]') : null
+    if (anc && anc !== gear) targets.push(anc)
+    var style = null
+    var inner = null
+    var hovered = false
+    var result = null
+    try {
+      style = doc.createElement('style')
+      style.textContent = HIDE_CSS
+      ;(doc.head || doc.documentElement).appendChild(style)
+      hovered = true
+      fireAll(targets, HOVER)
+      var found = await waitFor(findRow, PANEL_MS)
+      if (found) {
+        var tier = parseTier(found.value)
+        if (tier) {
+          result = { tier: tier, auto: false }
+        } else if (isAuto(found.value)) {
+          // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
+          inner = found.row.querySelector('[aria-haspopup]')
+          if (inner) {
+            fire(inner, HOVER)
+            var checked = await waitFor(checkedRadio, SUBMENU_MS)
+            var m = checked ? AUTO_TIER_RE.exec(textOf(checked)) : null
+            var t2 = m ? parseTier(m[1]) : null
+            result = t2 ? { tier: t2, auto: true } : null
+          }
+        }
+      }
+    } catch (e) {
+      result = null
+    } finally {
+      // 无论如何：分发离开事件、等面板关掉（样式还在，关的过程中也看不见）、撤样式
+      try {
+        if (hovered) {
+          if (inner) { try { fire(inner, LEAVE) } catch (e1) {} }
+          fireAll(targets, LEAVE)
+          await waitFor(function () { return !findRow() && !radios().length }, LEAVE_MS)
+        }
+      } catch (e2) {}
+      try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
+    }
+    return result
+  }
+}
   var clip = clipFactory(win, doc, { mute: false })
   // 探针装在一个临时宿主上而不是 window：读一次就扔，任何 window 上都不留 __lw——
   // 哪怕以后有人把注入改到 MAIN world，也碰不到分钟级采集器挂在页面上的那个 __lw
@@ -440,6 +555,14 @@ export function readLivePage(cfg) {
     // 中途抛错也要断开（chatHost 非空时会挂 observer），不留尾巴
     if (host.__lw && typeof host.__lw.disconnect === 'function') host.__lw.disconnect()
   }
+  // 画质：最后读，且读完（面板已关）才往下走 —— 弹窗随后要 captureVisibleTab，不能把面板截进去。
+  // 单独一个 try：任何失败只让 quality 为 null
+  var quality = null
+  try {
+    quality = await qualityFactory(win, doc)()
+  } catch (e) {
+    quality = null
+  }
   var loc = (doc && doc.location) || win.location
   var vv = win.visualViewport
   return {
@@ -453,7 +576,9 @@ export function readLivePage(cfg) {
     viewerSource: sample ? sample.viewer_source : null,
     coLive: sample ? sample.co_live : null,
     // 侧栏读没读到、为什么没读到（liveProbe 的 co_live_status）；弹窗据此提示
-    coLiveStatus: sample && sample.co_live_status ? sample.co_live_status : null
+    coLiveStatus: sample && sample.co_live_status ? sample.co_live_status : null,
+    // { tier, auto } 或 null（读不到就是 null，绝不用视频高度去猜）
+    quality: quality
   }
 })(window, document, cfg)
 }
