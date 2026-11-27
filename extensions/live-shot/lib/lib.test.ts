@@ -5,6 +5,7 @@ import { cropRect } from './crop.js'
 import { bumpShots, jstDay, shotsToday } from './day.js'
 import { handleFromLiveUrl } from './liveUrl.js'
 import { needsRefresh, sessionFromAuth } from './session.js'
+import { READ_TIMEOUT_MS, withTimeout } from './timeout.js'
 import { coLiveLine, qualityLine, readingNotice, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
 
 test('handleFromLiveUrl：只认 tiktok.com/@handle/live', () => {
@@ -244,4 +245,21 @@ test('qualityLine：读到了写档位，自动档加 Auto；读不到写「未�
   for (const q of [null, undefined, { tier: null, auto: true }, { tier: 'toString', auto: false }, { tier: 5, auto: null }]) {
     assert.deepEqual(qualityLine(q), { text: '清晰度 未知', tone: '' })
   }
+})
+
+test('withTimeout：按时结束就原样给结果（成功或失败），计时器清掉', async () => {
+  const cleared: unknown[] = []
+  const setT = (fn: () => void, ms: number) => setTimeout(fn, ms)
+  const clearT = (id: unknown) => { cleared.push(id); clearTimeout(id as ReturnType<typeof setTimeout>) }
+  assert.deepEqual(await withTimeout(Promise.resolve({ quality: null }), 1000, setT, clearT), { quality: null })
+  await assert.rejects(() => withTimeout(Promise.reject(new Error('no tab')), 1000, setT, clearT), /no tab/)
+  assert.equal(cleared.length, 2, '两次都清了计时器')
+})
+
+test('withTimeout：到点还没结束 → 以 timeout 失败（弹窗按读取失败处理），不等原 Promise', async () => {
+  const never = new Promise(() => {})
+  const t0 = Date.now()
+  await assert.rejects(() => withTimeout(never, 20), /timeout/)
+  assert.ok(Date.now() - t0 < 1000)
+  assert.ok(READ_TIMEOUT_MS >= 6000 && READ_TIMEOUT_MS <= 10_000, '比页内总截止（约 4s）宽，又不让弹窗干等')
 })
