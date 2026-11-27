@@ -551,7 +551,9 @@ export default function ShotLightbox({
                   {/* 自动采集的直播态。开播时刻是直播间自己报的 stream_started_at
                       (同一场的多张截图值一致),时长只说明「截图时已播多久」,
                       看不出对方的开播作息,所以两个都给。 */}
-                  {ov.live && (
+                  {/* 这一行在没有直播态时也要画：清晰度未知同样显示「未知」，不隐藏（人工上传的图也一样）。
+                      其余几项各自按字段有无渲染。仅看图（cleanView）时随整个渐变层一起收起。 */}
+                  {(ov.live || ov.quality) && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums text-white/75">
                       {/* 清晰度：采集时从播放器菜单读到的档位；读不到显示「未知」，不推断。 */}
                       <QualityBadge tier={selected.quality_tier} />

@@ -13,6 +13,8 @@ import type { CompetitorShot } from './types.ts'
 export interface ShotOverlaySections {
   /** 直播态 chips：在线人数 / 开播时刻 / 已播时长。 */
   live: boolean
+  /** 清晰度：有选中项就有；读不到显示「未知」，不隐藏，所以不依赖直播态字段。 */
+  quality: boolean
   /** 人眼核实截图时写的一句话概括；人工上传的图这个字段是空串。 */
   caption: boolean
   /** 胶片条：当天不止一张时才有，承担"共几张 / 现在第几张 / 跳转"。 */
@@ -21,7 +23,7 @@ export interface ShotOverlaySections {
   edit: boolean
   /** 「同期在播」：这张截图有同一秒别家的读数（或读数请求失败要报一句）时才有。 */
   coLive: boolean
-  /** 五段全空 —— 渐变层整个不画，图上只剩左上角那两颗胶囊。 */
+  /** 各段全空（只在没有选中项时）—— 渐变层整个不画。 */
   footer: boolean
 }
 
@@ -48,7 +50,9 @@ export function shotOverlaySections(
   const edit = has && canEdit
   // 同期段由调用方告知有没有东西可画（读数来自另一次请求，不在 shot 字段里）
   const coLive = has && coLiveAvailable
-  return { live, caption, strip, edit, coLive, footer: live || caption || strip || edit || coLive }
+  // 清晰度一行总是在：未知也要明说「未知」，人工上传、没有直播态的图同样要看得到。
+  const quality = has
+  return { live, quality, caption, strip, edit, coLive, footer: live || quality || caption || strip || edit || coLive }
 }
 
 /** 备注折叠时显示几行。与组件里的 `line-clamp-2` 同步。 */
