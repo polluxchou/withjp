@@ -3,6 +3,7 @@
 import { API_BASE, SUPABASE_ANON_KEY, SUPABASE_URL } from './config.local.js'
 import { PROBE_CONFIG, readLivePage } from './generated/page-reader.js'
 import { createApi } from './lib/api.js'
+import { CAPTURE, HISTORY, createBusyGate } from './lib/busy.js'
 import { cropRect } from './lib/crop.js'
 import { bumpShots, shotsToday } from './lib/day.js'
 import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/history.js'
@@ -237,15 +238,24 @@ async function captureCrop(tab, reading) {
 
 // 每次截图（打开弹窗、「再截一张」「重试」「重新截」）都走这里。弹窗开着时插件仍有当前标签页的权限，
 // 不关弹窗就能再截一张；上一张没传的留在暂存区。截图过程中按钮收起、版面上移，双击的第二下会落到
-// 暂存区缩略图上——所以截图期间既不起第二次截图（Chrome 每秒最多截 2 次），也不打开确认页
-let capturing = false
+// 暂存区缩略图上——所以截图期间既不起第二次截图（Chrome 每秒最多截 2 次），也不打开确认页。
+// 同理，截图与「读开播记录」互斥（lib/busy.js）：读记录会让页面点开主播头像弹窗，进到截图里、
+// 或让页内读取看见别的弹层。截图期间「读开播记录」按钮置灰；读记录期间不起截图
+const gate = createBusyGate()
+const syncHistoryBtn = () => {
+  $('history-btn').disabled = gate.busy()
+}
 async function prepare() {
-  if (capturing) return
-  capturing = true
+  if (!gate.enter(CAPTURE)) {
+    if (gate.holder() === HISTORY) showNotice('正在读开播记录，读完再截')
+    return
+  }
+  syncHistoryBtn()
   try {
     await captureNow()
   } finally {
-    capturing = false
+    gate.leave(CAPTURE)
+    syncHistoryBtn()
   }
 }
 
@@ -537,11 +547,10 @@ async function setupHistory() {
   const handle = tab && tab.url ? handleFromLiveUrl(tab.url) : null
   $('history').hidden = !handle
   if (!handle) return
-  let busy = false
   $('history-btn').onclick = async () => {
-    if (busy) return
-    busy = true
-    $('history-btn').disabled = true
+    // 截图进行中（含页内读取与 captureVisibleTab）不动页面；同一件事也不重入
+    if (!gate.enter(HISTORY)) return
+    syncHistoryBtn()
     renderHistoryLines([{ text: '读取中…', tone: '' }])
     try {
       let read = null
@@ -571,8 +580,8 @@ async function setupHistory() {
       }
       renderHistoryLines(out.lines)
     } finally {
-      busy = false
-      $('history-btn').disabled = false
+      gate.leave(HISTORY)
+      syncHistoryBtn()
     }
   }
 }
