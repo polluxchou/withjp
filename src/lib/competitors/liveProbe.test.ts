@@ -1087,8 +1087,64 @@ test('事件序列：悬停 5 个、离开 4 个，冒泡/不冒泡与原生一�
   for (const e of page.env.log) {
     assert.equal(e.init.bubbles, bubbles[e.type], e.type)
     assert.equal(e.init.composed, true, e.type)
-    assert.ok(!('view' in e.init), '不能传 view：隔离世界的 window 与页面世界不是同一个')
+    assert.ok(!('view' in e.init), '不传 view：两个世界包的是同一个 window，但隔离世界那层包装塞进事件会怎样没验证过，省掉最稳')
   }
+})
+
+test('事件带 pointerType: mouse、button: 0；目标有 getBoundingClientRect 时坐标取它的中心，没有就不带坐标', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  await qualityFactory(page.win, page.doc)()
+  for (const e of page.env.log) {
+    assert.equal(e.init.pointerType, 'mouse', e.type)
+    assert.equal(e.init.button, 0, e.type)
+  }
+  for (const e of page.env.log.filter((x) => x.target === 'control-setting')) {
+    assert.equal(e.init.clientX, 860 + 12)
+    assert.equal(e.init.clientY, 820 + 12)
+  }
+  for (const e of page.env.log.filter((x) => x.target === 'player-settings')) {
+    assert.ok(!('clientX' in e.init) && !('clientY' in e.init), '没有矩形就不编坐标')
+  }
+})
+
+test('重试离开时页面上的那次指针移动落在左上角 (0,0)', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: 1 })
+  await qualityFactory(page.win, page.doc)()
+  const moves = page.env.log.filter((e) => e.target === 'body')
+  assert.equal(moves.length, 2)
+  for (const e of moves) assert.deepEqual([e.init.clientX, e.init.clientY], [0, 0])
+})
+
+test('某一种事件构造器抛错（比如没有 PointerEvent）：同一目标的其它事件照发，照样读到', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  ;(page.win as Record<string, unknown>).PointerEvent = class { constructor() { throw new Error('no pointer events') } }
+  const before = page.doc.activeElement
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.ok(page.env.log.some((e) => e.target === 'control-setting' && e.type === 'mouseover'))
+  assert.ok(page.env.log.some((e) => e.target === 'player-settings' && e.type === 'mouseleave'))
+  assertClean(page, before)
+})
+
+test('页面上有两个齿轮（PK / 连麦布局）：选主 video 所在播放器里的那个，另一个不碰', async () => {
+  const page = makeQualityPage({ value: '360p', secondGear: true })
+  const before = page.doc.activeElement
+  assert.equal(page.doc.querySelector('[data-e2e="control-setting"]'), page.otherGear, '前置：DOM 顺序第一个是另一个齿轮')
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.ok(!page.env.log.some((e) => e.target === 'control-setting' && e.init.clientX === undefined), '发给的是有矩形的主齿轮')
+  assertClean(page, before)
+  // 没有 video 可比：退回第一个
+  const p2 = makeQualityPage({ value: '360p', secondGear: true })
+  p2.videoEl.remove()
+  assert.deepEqual(await rawQualityFactory(p2.win, p2.doc)(), { quality: null, panelStuck: false })
+})
+
+test('页面 CSP 拦了内联样式（style.sheet 为 null）：不悬停、不发任何事件，quality 为 null，样式节点也撤掉', async () => {
+  const page = makeQualityPage({ value: '360p', cspBlocksStyle: true })
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: false })
+  assert.deepEqual(page.env.log, [], '一个事件都不发：面板没法藏就不能让它弹出来')
+  assert.equal(page.state.hoverCount, 0)
+  assert.equal(page.styles().length, 0)
+  assert.equal(page.clock.now, 0)
 })
 
 test('读取期间面板一直在透明样式之下（样式先于面板注入、晚于面板撤掉）', async () => {

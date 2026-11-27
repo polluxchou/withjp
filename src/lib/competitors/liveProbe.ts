@@ -599,6 +599,8 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
   // 后面不能紧跟英文字母：automatic / autoplay 不是 Auto
   var AUTO_RE = /^(?:auto|自动|自動|オート)(?![a-z])/i
   var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\\s*[（(]\\s*([^）)]*?)\\s*[）)]$/i
+  // mousemove 刻意留在悬停序列里、发给哪些目标也不变：它会不会顺带唤出播放器底部控制栏（进而出现在截图里），
+  // 只能在真实直播间里判断（见 docs/competitors.md §12.1 的真机核对清单），单测判断不了
   var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
   var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
   // 重试离开时在页面左上角 (0,0) 发一次指针移动：floating-ui 这类弹层在 document 上听 mousemove 判断指针是否已离开
@@ -636,17 +638,53 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       }
       return null
     }
+    // 目标矩形的中心（视口坐标）；拿不到就是 null，事件就不带坐标
+    function centre(t) {
+      try {
+        if (t && typeof t.getBoundingClientRect === 'function') {
+          var r = t.getBoundingClientRect()
+          var x = (r.left !== undefined ? r.left : r.x) + r.width / 2
+          var y = (r.top !== undefined ? r.top : r.y) + r.height / 2
+          if (isFinite(x) && isFinite(y)) return { x: x, y: y }
+        }
+      } catch (e) {}
+      return null
+    }
     // bubbles：over/out/move 冒泡，enter/leave 不冒泡；cancelable 与浏览器原生一致。不传 view。
-    function fire(target, seq) {
+    // pointerType: mouse、button: 0（主键、未按下）、clientX/Y 取目标中心（at 给了就用 at），尽量像真鼠标。
+    // 每个事件各自 try：某一种事件构造器抛错，不能让同一目标后面的事件也发不出去
+    function fire(target, seq, at) {
+      var pt = at || centre(target)
       for (var i = 0; i < seq.length; i++) {
-        var name = seq[i][0], bubbles = seq[i][1]
-        var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
-        target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
+        try {
+          var name = seq[i][0], bubbles = seq[i][1]
+          var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
+          var init = { bubbles: bubbles, cancelable: bubbles, composed: true, pointerType: 'mouse', button: 0 }
+          if (pt) { init.clientX = pt.x; init.clientY = pt.y }
+          target.dispatchEvent(new Ctor(name, init))
+        } catch (e) {}
       }
     }
     // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
-    function fireAll(targets, seq) {
-      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq) } catch (e) {} } }
+    function fireAll(targets, seq, at) {
+      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq, at) } catch (e) {} } }
+    }
+    // 齿轮：页面上只有一个就是它。PK / 连麦布局可能有多个：优先 [data-e2e="player-settings"] 里的，
+    // 再从主 video（第一个 <video>）往上找，最先包住某个齿轮的那一层里的那个；都对不上就退回第一个
+    function pickGear() {
+      var gears = snapshot(doc.querySelectorAll('[data-e2e="control-setting"]'))
+      if (!gears.length) return doc.querySelector('[data-e2e="player-settings"]')
+      if (gears.length === 1) return gears[0]
+      var pool = []
+      for (var i = 0; i < gears.length; i++) { if (gears[i].closest && gears[i].closest('[data-e2e="player-settings"]')) pool.push(gears[i]) }
+      if (!pool.length) pool = gears
+      try {
+        var video = doc.querySelector('video')
+        for (var n = video ? video.parentNode : null; n && typeof n.contains === 'function'; n = n.parentNode) {
+          for (var j = 0; j < pool.length; j++) { if (n.contains(pool[j])) return pool[j] }
+        }
+      } catch (e) {}
+      return gears[0]
     }
     function popoverOf(n) { return n && n.closest ? n.closest(POPOVER_SEL) : null }
     function isNew(p) { return preExisting.indexOf(p) < 0 }
@@ -747,7 +785,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
     }
 
     // 没有齿轮就什么都不碰：连样式都不注入
-    var gear = doc.querySelector('[data-e2e="control-setting"]') || doc.querySelector('[data-e2e="player-settings"]')
+    var gear = pickGear()
     if (!gear) return { quality: null, panelStuck: false }
     var targets = [gear]
     var anc = gear.closest ? gear.closest('[data-e2e="player-settings"]') : null
@@ -762,6 +800,8 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
       style = doc.createElement('style')
       style.textContent = HIDE_CSS
       ;(doc.head || doc.documentElement).appendChild(style)
+      // 页面 CSP 拦了内联样式时 <style> 插得进去但 sheet 是 null：面板藏不住，就一个事件都不发（finally 撤掉这个空样式）
+      if (!style.sheet) return { quality: null, panelStuck: false }
       hovered = true
       // 悬停之前先记下已有的弹层（只存引用，不碰页面）
       try { preExisting = snapshot(doc.querySelectorAll(POPOVER_SEL)); preRadios = snapshot(radios()) } catch (e0) { preExisting = []; preRadios = [] }
@@ -802,7 +842,7 @@ export const QUALITY_FACTORY_SRC = `function (win, doc) {
           if (!gone) {
             fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
             fireAll(targets, LEAVE)
-            fireAll([doc.body || doc.documentElement], MOVE_AWAY)
+            fireAll([doc.body || doc.documentElement], MOVE_AWAY, { x: 0, y: 0 })
             gone = await waitGone(settle, RETRY_LEAVE_MS)
           }
           if (!gone) stuck = true
