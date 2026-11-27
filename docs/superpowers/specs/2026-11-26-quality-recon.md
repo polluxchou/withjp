@@ -41,6 +41,34 @@
 - 所以档位不能再做白名单：`quality_tier` 存菜单里的档位文字（规范化小写），格式为 `original` 或 `<高度>p[<帧率>]`（如 `720p`、`1080p60`）。
 - 设计文档 §4 / §6.1 与迁移里的 `check (quality_tier in (...))` 随之放宽成格式校验；筛选项不再写死四档，用「已知常见档位 + 未知」的有序列表。
 
+## 2.6 第二轮（监听脚本，用户真实操作两遍）
+
+| 项 | 观察 |
+|---|---|
+| 齿轮 | `[data-e2e="player-settings"][role="button"]` 里面是 `[data-e2e="control-setting"]` |
+| 展开方式 | **悬停即展开**：鼠标进齿轮约 200ms 后面板出现，之后的点击才发生（两遍都是 hover 在前、DOM 出现在 click 之前）。展开时 `document.activeElement` 仍是 `BODY`，没抢焦点 |
+| 面板 | `div[role="dialog"]`（类名含 `tux-popover`）→ `.setting-menu` → 若干 `div[role="menuitem"]`；Quality 行带 `aria-haspopup="dialog" aria-expanded="false"` |
+| Quality 行 | 左：`div.text-inherit` = `Quality`；右：`div.text-UIText3` 里的 `div.mr-4` = 当前值。手选 360p 时值是 `360p`；**选 Auto 时第一层只显示 `Auto`，没有括号里的实际档位** |
+| 子菜单 | 悬停 Quality 行即出现（没点行）；选项是 `div[role="menuitemradio"]`，文字在 `span.flex.justify-between` 里 |
+| 收起 | 用户点了某个档位后约 0.5s 面板自己关；焦点停在被点的 `menuitemradio` 上（这是用户点击造成的，不是展开造成的） |
+| 视频 | 展开面板期间 `video.paused` 为 false；选档位之后 paused 一度为 true（用户切画质导致，非读取造成） |
+
+对实现的含义：
+1. 手选档位：悬停齿轮 → 读第一层 Quality 行右侧文字即可。
+2. Auto：第一层只有 `Auto`，要知道实际落到哪档，必须再悬停 Quality 行，读子菜单里 `Auto(…)` 的括号内容（待确认，见下一轮）。
+3. 悬停展开不动画质、不抢焦点，但面板会可见地弹出；读取时要把面板在视觉上隐藏（注入样式使 `[role=dialog]` 弹层透明且不接收指针事件）再读，读完分发离开事件并撤掉样式。这需要在真实直播间验证：合成的悬停事件能否触发展开、面板是否确实不可见、是否能自己收回、画面与焦点有无变化。
+
+## 2.7 第三轮（合成悬停试读，用户真实直播间，手选 360p，无任何可见异常）
+
+- 往 `[data-e2e="control-setting"]` 及其 `[data-e2e="player-settings"]` 祖先分发 `pointerover/pointerenter/mouseover/mouseenter/mousemove`，约 220–260ms 后设置面板出现；读到 Quality 行值 `360p`。
+- 读取前注入 `[role="dialog"][class*="tux-popover"]{opacity:0;pointer-events:none;transition:none;animation:none}`，面板 `opacity` 实测为 0，用户看不到任何闪动。
+- 往 Quality 行里的 `[aria-haspopup]` 内层元素分发同样的悬停事件，约 110ms 后子菜单出现（分发给整行 `[role=menuitem]` 不行，要给内层 `[aria-haspopup]`）。内层元素 `aria-expanded` 变为 `true`。
+- 子菜单项：`div[role="menuitemradio"][aria-checked="true|false"]`，文字在 `span.flex.justify-between`；选中的那项 `aria-checked="true"` 且多一个对勾 svg。本次顺序：`Auto, Original, 1080p60, 720p60, 720p, 540p, 360p`（选中 `360p`）。
+- 分发 `pointerout/pointerleave/mouseout/mouseleave` 后面板与子菜单在 1.5s 内自己关闭（`row: false, radios: 0`）；不需要 Esc。
+- 全程 `document.activeElement` 保持 `BODY`，`video.paused` 一直为 false，播放时间正常前进（876.18 → 878.02）。
+- 结论：**「合成悬停 + 透明化弹层 + 读完分发离开」可行**，且满足不闪、不改画质、不抢焦点。
+- 仍待确认：选 **Auto** 时，子菜单里被勾选的 Auto 项文字是否带括号里的实际档位（如 `Auto(720p)`）。第一层行值在 Auto 时只有 `Auto`。
+
 ## 3. 对 Task 3 实现的含义
 
 1. 读取必须在设置面板打开时进行，所以要在截图流程里自动展开再收起面板。
