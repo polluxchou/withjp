@@ -10,6 +10,8 @@ import {
   qualityDisplay,
   qualityFilterOptions,
   qualityLabelKey,
+  shotQualityTier,
+  withShotQuality,
 } from './quality.ts'
 
 test('KNOWN_QUALITY_TIERS 有序，且本身已按 compareQualityTier 排好', () => {
@@ -87,4 +89,30 @@ test('qualityDisplay：original / 未知走翻译，其余直接显示档位文�
   assert.equal(qualityDisplay(null, tr), '<qualityUnknown>')
   assert.equal(qualityDisplay('1080p60', tr), '1080p60')
   assert.equal(qualityDisplay('720p', tr), '720p')
+})
+
+// 迁移还没跑时 select * 的行没有 quality_tier 这个字段，值是 undefined 而不是 null：必须同样当「未知」。
+test('qualityLabelKey / qualityDisplay：字段缺失（undefined）与 null 一样是未知，绝不返回 undefined', () => {
+  const tr = (k: string) => `<${k}>`
+  assert.equal(qualityLabelKey(undefined), 'qualityUnknown')
+  assert.equal(qualityDisplay(undefined, tr), '<qualityUnknown>')
+  assert.equal(typeof qualityDisplay(undefined, tr), 'string')
+})
+
+test('shotQualityTier：字段缺失 / null / 非字符串 → null；合法档位原样', () => {
+  assert.equal(shotQualityTier({}), null)
+  assert.equal(shotQualityTier({ quality_tier: undefined }), null)
+  assert.equal(shotQualityTier({ quality_tier: null }), null)
+  assert.equal(shotQualityTier({ quality_tier: '720p' }), '720p')
+})
+
+test('withShotQuality：补齐缺失的两个字段为 null，已有的保持不变，不改入参', () => {
+  const row = { id: 'x' } as { id: string; quality_tier?: string | null; quality_auto?: boolean | null }
+  const out = withShotQuality(row)
+  assert.equal(out.quality_tier, null)
+  assert.equal(out.quality_auto, null)
+  assert.equal('quality_tier' in row, false)
+  const kept = withShotQuality({ id: 'y', quality_tier: '720p', quality_auto: true })
+  assert.equal(kept.quality_tier, '720p')
+  assert.equal(kept.quality_auto, true)
 })

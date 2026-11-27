@@ -9,7 +9,7 @@ import Button from '@/components/ui/Button'
 import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
-import { compareQualityFilter, parseQualityTier, qualityDisplay, type QualityFilter } from '@/lib/competitors/quality'
+import { compareQualityFilter, parseQualityTier, qualityDisplay, shotQualityTier, type QualityFilter } from '@/lib/competitors/quality'
 import { isUuid } from '@/lib/competitors/shotSearchQuery'
 import { mergePage, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
 import { isValidShotDate, shiftDate, UNDATED_KEY } from '@/lib/competitors/shotGrid'
@@ -258,7 +258,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
                           <img src={s.image_url} alt="" className="h-full w-full object-cover" loading="lazy" />
                         </button>
                         <span className="pointer-events-none absolute right-1 top-1">
-                          <QualityBadge tier={s.quality_tier} />
+                          <QualityBadge tier={shotQualityTier(s)} />
                         </span>
                       </li>
                     )

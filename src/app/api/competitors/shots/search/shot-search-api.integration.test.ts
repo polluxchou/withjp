@@ -438,6 +438,16 @@ test('quality 认带帧率的档位（1080p60 / 720p60），与 720p 互不混�
   assert.deepEqual(idsOf(pageOf((await t.get('quality=720P60&quality=unknown')).body)), q([2, 4]))
 })
 
+test('迁移前的行没有 quality 两列（undefined）：检索结果在边界处补成 null，界面不会拿到 undefined', async () => {
+  const legacy = shot(1, { shot_on: '2026-11-05' })
+  delete legacy.quality_tier
+  delete legacy.quality_auto
+  const t = setup({ competitor_shots: [legacy] })
+  const page = pageOf((await t.get('')).body)
+  assert.equal(page.shots[0].quality_tier, null)
+  assert.equal(page.shots[0].quality_auto, null)
+})
+
 test('quality 格式不对 → 400 invalid quality', async () => {
   const t = setup({ competitor_shots: QUALITY_ROWS() })
   for (const bad of ['4k', 'auto', '0p', '12345p']) {

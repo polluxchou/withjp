@@ -19,6 +19,7 @@ import {
   type ShotCursor,
   type ShotSearchFilters,
 } from './shotSearchQuery.ts'
+import { withShotQuality } from './quality.ts'
 import type { CompetitorShot } from './types.ts'
 
 const ok = <T,>(data: T): ServiceResult<T> => ({ data, error: null })
@@ -152,7 +153,8 @@ export function createShotSearchService(db: ShotSearchDb) {
     const res = await query
     if (res.error) return err('db_error', res.error.message)
 
-    const fetched = (res.data ?? []) as unknown as CompetitorShot[]
+    // 迁移前的行没有 quality 两列（undefined）：在行进入界面的边界补成 null
+    const fetched = ((res.data ?? []) as unknown as CompetitorShot[]).map(withShotQuality)
     const hasMore = fetched.length > SHOT_SEARCH_PAGE_SIZE
     const rows = hasMore ? fetched.slice(0, SHOT_SEARCH_PAGE_SIZE) : fetched
 

@@ -169,3 +169,15 @@ test('不修改传入的分组数组与分组对象', () => {
   mergePage(g1, page([shot('a2', S1.key, { quality_tier: '360p' })], [S1]))
   assert.deepEqual(g1, snapshot)
 })
+
+test('图里没有 quality_tier 字段（迁移前的行，值是 undefined）按未知算：hasUnknown 为真，tiers 里不出现 undefined', () => {
+  const legacy = shot('l1', S1.key)
+  delete (legacy as Partial<SearchShot>).quality_tier
+  delete (legacy as Partial<SearchShot>).quality_auto
+  const g = mergePage([], page([legacy, shot('l2', S1.key, { quality_tier: '720p' })], [S1]))
+  assert.equal(g[0].hasUnknown, true)
+  assert.deepEqual(g[0].tiers, ['720p'])
+  const only = mergePage([], page([legacy], [S1]))
+  assert.deepEqual(only[0].tiers, [])
+  assert.equal(only[0].hasUnknown, true)
+})

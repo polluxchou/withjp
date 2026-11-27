@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import { shotQualityTier } from './quality.ts'
 import { CAPTION_CLAMP_LINES, captionOverflowsClamp, shotOverlaySections } from './shotOverlay.ts'
 
 /** 人工上传：caption 是空串，两个直播态字段为 null。 */
@@ -125,4 +126,10 @@ test('coLive 省略或 false：coLive 段不开，其余各段不受影响', () 
 
 test('没有选中项时 coLive 也不画：这一段的作用对象就是选中项', () => {
   assert.equal(shotOverlaySections(null, true, 3, true).coLive, false)
+})
+
+test('选中图没有 quality_tier 字段（迁移前的行）：清晰度一行照画，档位按未知（null）取，不是 undefined', () => {
+  const legacy = { ...manual } // 没有 quality_tier / quality_auto 键
+  assert.equal(shotOverlaySections(legacy, false, 1).quality, true)
+  assert.equal(shotQualityTier(legacy as { quality_tier?: string | null }), null)
 })

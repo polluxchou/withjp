@@ -82,13 +82,29 @@ export type QualityLabelKey = 'qualityOriginal' | 'qualityUnknown'
  * 需要翻译的档位才有文案键：original 与未知（null）。其它档位（720p、1080p60……）返回 null，
  * 调用方直接显示档位文字，见 qualityDisplay。
  */
-export function qualityLabelKey(tier: QualityTier | null): QualityLabelKey | null {
-  if (tier === null) return 'qualityUnknown'
+export function qualityLabelKey(tier: QualityTier | null | undefined): QualityLabelKey | null {
+  // undefined = 迁移前的行没有这个字段，和 null 一样是未知
+  if (tier == null) return 'qualityUnknown'
   return tier === 'original' ? 'qualityOriginal' : null
 }
 
 /** 档位的显示文字：original / 未知走 i18n（translate），其余原样显示档位。徽章、筛选项、分组标题共用。 */
-export function qualityDisplay(tier: QualityTier | null, translate: (key: QualityLabelKey) => string): string {
+export function qualityDisplay(tier: QualityTier | null | undefined, translate: (key: QualityLabelKey) => string): string {
   const key = qualityLabelKey(tier)
   return key === null ? (tier as QualityTier) : translate(key)
+}
+
+/**
+ * 一张截图的档位，缺字段一律当未知（null）。迁移还没跑时 `select *` 的行根本没有 quality_tier，
+ * 值是 undefined 而不是 null；凡是取档位去分支或喂给文案的地方都走这里，别直接读 shot.quality_tier。
+ */
+export function shotQualityTier(shot: { quality_tier?: QualityTier | null }): QualityTier | null {
+  return typeof shot.quality_tier === 'string' ? shot.quality_tier : null
+}
+
+/** 行进入界面的边界处调用：把缺失的 quality_tier / quality_auto 补成 null（不改入参）。 */
+export function withShotQuality<T extends { quality_tier?: QualityTier | null; quality_auto?: boolean | null }>(
+  row: T,
+): T & { quality_tier: QualityTier | null; quality_auto: boolean | null } {
+  return { ...row, quality_tier: shotQualityTier(row), quality_auto: row.quality_auto ?? null }
 }

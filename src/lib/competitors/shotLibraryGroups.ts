@@ -8,7 +8,7 @@
 // 同一天里按开播时刻倒序；未归场次（没有开播时刻）的分组垫在当天最后，没有日期的排在全表最后。
 // 绝大多数场次的「所在日期」与开播时刻同序，这样排出来的就是开播时刻倒序；只有跨午夜的场次，
 // 会按它最近一张截图的日期站位。
-import { compareQualityTier, type QualityTier } from './quality.ts'
+import { compareQualityTier, shotQualityTier, type QualityTier } from './quality.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
 
@@ -30,8 +30,10 @@ function summarize(shots: SearchShot[]): { tiers: QualityTier[]; hasUnknown: boo
   const seen = new Set<QualityTier>()
   let hasUnknown = false
   for (const s of shots) {
-    if (s.quality_tier === null) hasUnknown = true
-    else seen.add(s.quality_tier)
+    // 字段缺失（迁移前的行，undefined）与 null 一样算未知
+    const tier = shotQualityTier(s)
+    if (tier === null) hasUnknown = true
+    else seen.add(tier)
   }
   return { tiers: Array.from(seen).sort(compareQualityTier), hasUnknown }
 }
