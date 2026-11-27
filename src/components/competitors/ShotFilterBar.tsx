@@ -1,23 +1,15 @@
 // src/components/competitors/ShotFilterBar.tsx
 'use client'
 
-import { useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { ChevronDown } from 'lucide-react'
 import { Field, Input, SearchInput } from '@/components/ui/Field'
 import Button from '@/components/ui/Button'
 import { FOCUS_RING } from '@/lib/ui/recipes'
-import { qualityDisplay, qualityFilterOptions, type QualityFilter } from '@/lib/competitors/quality'
+import { qualityDisplay, qualityFilterOptions, rememberOffListQualities, type QualityFilter } from '@/lib/competitors/quality'
+import type { ShotLibraryFilters } from '@/lib/competitors/shotLibraryUrl'
 import type { CompetitorOption } from '@/lib/competitors/shotSearchService'
-
-/** 截图库的筛选条件。from / to 为空串表示不限（URL 里写成 `from=`，刷新也保持「不限」）。 */
-export interface ShotLibraryFilters {
-  competitorIds: string[]
-  includeChildren: boolean
-  from: string
-  to: string
-  qualities: QualityFilter[]
-}
 
 export const competitorName = (c: Pick<CompetitorOption, 'handle' | 'display_name'>): string =>
   c.display_name?.trim() || c.handle
@@ -52,6 +44,39 @@ export default function ShotFilterBar({
   const panelId = useId()
   const qualityLabelId = useId()
   const accountsLabelId = useId()
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  // 本次会话里选过的非常驻档位（如分享链接里的 quality=480p）：取消选中后芯片仍留着，可以再点回来。
+  // 在渲染期直接并入（官方的「由 props 推导 state」写法）：没有新增时引用不变，不会多渲染一轮。
+  const [seenQualities, setSeenQualities] = useState<readonly QualityFilter[]>([])
+  const nextSeen = rememberOffListQualities(seenQualities, value.qualities)
+  if (nextSeen !== seenQualities) setSeenQualities(nextSeen)
+
+  // 主播面板是就地展开的，不是浮层，但仍按「可关闭的面板」处理：点面板与触发钮之外的地方、按 Esc 都收起。
+  // Esc 时焦点原本在面板里（或没有落点）就还给触发钮，键盘用户不会掉到页面顶部。
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (target && (triggerRef.current?.contains(target) || panelRef.current?.contains(target))) return
+      setOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      const active = document.activeElement
+      const inside = !active || active === document.body
+        || triggerRef.current?.contains(active) || panelRef.current?.contains(active)
+      setOpen(false)
+      if (inside) triggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
 
   const ordered = useMemo(() => orderOptions(options), [options])
   const byId = useMemo(() => new Map(options.map((o) => [o.id, o])), [options])
@@ -87,15 +112,17 @@ export default function ShotFilterBar({
       className="min-w-0 space-y-3 rounded-card border border-line bg-surface p-3 shadow-card sm:p-4"
     >
       <div className="flex min-w-0 flex-wrap items-end gap-3">
-        {/* 主播：可搜索多选。面板就地展开（不浮层），手机上不会被裁、也不用处理点外面关闭。 */}
+        {/* 主播：可搜索多选。面板就地展开（不浮层），手机上不会被裁；点外面 / Esc 收起见上面的 effect。 */}
         <div className="min-w-0 basis-full sm:basis-64">
           <span id={accountsLabelId} className="mb-1.5 block text-xs font-medium text-ink-700">
             {t('shotLibAccounts')}
           </span>
           <button
+            ref={triggerRef}
             type="button"
             aria-expanded={open}
-            aria-controls={panelId}
+            // 面板收起时不在 DOM 里，aria-controls 不能指向不存在的节点：只在展开时设。
+            aria-controls={open ? panelId : undefined}
             aria-labelledby={`${accountsLabelId} ${panelId}-summary`}
             onClick={() => setOpen((v) => !v)}
             className={`flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-field border border-line-strong bg-surface px-3 text-sm text-ink-900 ${FOCUS_RING}`}
@@ -152,15 +179,12 @@ export default function ShotFilterBar({
       </div>
 
       {open && (
-        <div id={panelId} className="min-w-0 space-y-2 rounded-field border border-line bg-canvas p-2">
+        <div ref={panelRef} id={panelId} className="min-w-0 space-y-2 rounded-field border border-line bg-canvas p-2">
           <SearchInput
             aria-label={t('shotLibAccountsSearch')}
             placeholder={t('shotLibAccountsSearch')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setOpen(false)
-            }}
           />
           {matched.length === 0 ? (
             <p className="px-1 py-2 text-xs text-ink-400">{t('shotLibAccountsNoMatch')}</p>
@@ -199,7 +223,7 @@ export default function ShotFilterBar({
           {t('shotLibQuality')}
         </span>
         <div role="group" aria-labelledby={qualityLabelId} className="flex min-w-0 flex-wrap gap-2">
-          {qualityFilterOptions(value.qualities).map((q) => {
+          {qualityFilterOptions(value.qualities, nextSeen).map((q) => {
             const on = value.qualities.includes(q)
             return (
               <button

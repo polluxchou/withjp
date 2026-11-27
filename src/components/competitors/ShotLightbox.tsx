@@ -557,7 +557,7 @@ export default function ShotLightbox({
                   {(ov.live || ov.quality) && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums text-white/75">
                       {/* 清晰度：采集时从播放器菜单读到的档位；读不到显示「未知」，不推断。 */}
-                      <QualityBadge tier={shotQualityTier(selected)} />
+                      <QualityBadge tier={shotQualityTier(selected)} auto={selected.quality_auto} showAuto />
                       {selected.viewer_count != null && (
                         <span>{t('shotViewers', { count: selected.viewer_count })}</span>
                       )}
