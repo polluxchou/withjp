@@ -8,6 +8,7 @@ import { Field, Input, SearchInput } from '@/components/ui/Field'
 import Button from '@/components/ui/Button'
 import { FOCUS_RING } from '@/lib/ui/recipes'
 import { qualityDisplay, qualityFilterOptions, rememberOffListQualities, type QualityFilter } from '@/lib/competitors/quality'
+import { resolveDateDraft, withDate } from '@/lib/competitors/shotLibraryEdit'
 import type { ShotLibraryFilters } from '@/lib/competitors/shotLibraryUrl'
 import type { CompetitorOption } from '@/lib/competitors/shotSearchService'
 
@@ -29,6 +30,38 @@ function orderOptions(options: CompetitorOption[]): { option: CompetitorOption; 
   return out
 }
 
+/**
+ * 日期输入：本地草稿 + 合法才提交。网址里的值由 readFilters 把关（年份只认 1900–2999），
+ * 若输入框直接受网址控制，Chrome 里敲年份的第一位（0002-…）会被读成空串、框被清掉并白发一个请求。
+ * 草稿为空串或合法日期才往上提交；其余是敲到一半的中间态，留在框里，失焦时还原为已提交的值。
+ * 外部把值改掉（清除日期、起止颠倒被交换）时草稿跟着换（渲染期由 props 推导 state，不多渲染一轮）。
+ */
+function DateField({ label, value, onCommit }: { label: string; value: string; onCommit: (v: string) => void }) {
+  const [draft, setDraft] = useState(value)
+  const [seen, setSeen] = useState(value)
+  if (value !== seen) {
+    setSeen(value)
+    setDraft(value)
+  }
+  return (
+    <Field label={label}>
+      <Input
+        type="date"
+        value={draft}
+        onChange={(e) => {
+          const next = e.target.value
+          setDraft(next)
+          const r = resolveDateDraft(next)
+          if (r.commit) onCommit(r.value)
+        }}
+        onBlur={() => {
+          if (!resolveDateDraft(draft).commit) setDraft(value)
+        }}
+      />
+    </Field>
+  )
+}
+
 export default function ShotFilterBar({
   options,
   value,
@@ -36,7 +69,11 @@ export default function ShotFilterBar({
 }: {
   options: CompetitorOption[]
   value: ShotLibraryFilters
-  onChange: (next: ShotLibraryFilters) => void
+  /**
+   * 传「编辑函数」而不是整份新筛选：调用方在写网址的那一刻才拿地址栏当前的值去套用，
+   * 快速连点两下时第二下不会基于过期的渲染值把第一下覆盖掉（见 shotLibraryEdit.applyFilterEdit）。
+   */
+  onChange: (edit: (f: ShotLibraryFilters) => ShotLibraryFilters) => void
 }) {
   const t = useTranslations('competitors')
   const [open, setOpen] = useState(false)
@@ -87,6 +124,13 @@ export default function ShotFilterBar({
       o.handle.toLowerCase().includes(q) || (o.display_name ?? '').toLowerCase().includes(q))
   }, [ordered, query])
 
+  // 展开面板时把焦点送进搜索框（键盘 / 读屏用户不必再 Tab 找一遍）；收起时的还焦点见上面的 Esc 处理。
+  // SearchInput 不转发 ref，面板里的第一个 input 就是搜索框。
+  useEffect(() => {
+    if (open) panelRef.current?.querySelector('input')?.focus()
+  }, [open])
+
+  const noAccountSelected = value.competitorIds.length === 0
   const selected = new Set(value.competitorIds)
   const selectedNames = value.competitorIds.map((id) => byId.get(id)).filter(Boolean).map((o) => competitorName(o!))
   const summary =
@@ -96,14 +140,16 @@ export default function ShotFilterBar({
         ? selectedNames.join(' · ')
         : t('shotLibAccountsCount', { count: value.competitorIds.length })
 
-  const toggleCompetitor = (id: string) => {
-    const competitorIds = selected.has(id) ? value.competitorIds.filter((x) => x !== id) : [...value.competitorIds, id]
-    onChange({ ...value, competitorIds })
-  }
-  const toggleQuality = (q: QualityFilter) => {
-    const qualities = value.qualities.includes(q) ? value.qualities.filter((x) => x !== q) : [...value.qualities, q]
-    onChange({ ...value, qualities })
-  }
+  const toggleCompetitor = (id: string) =>
+    onChange((f) => ({
+      ...f,
+      competitorIds: f.competitorIds.includes(id) ? f.competitorIds.filter((x) => x !== id) : [...f.competitorIds, id],
+    }))
+  const toggleQuality = (q: QualityFilter) =>
+    onChange((f) => ({
+      ...f,
+      qualities: f.qualities.includes(q) ? f.qualities.filter((x) => x !== q) : [...f.qualities, q],
+    }))
 
   return (
     <div
@@ -136,42 +182,36 @@ export default function ShotFilterBar({
           </button>
         </div>
 
-        <label className="flex h-8 cursor-pointer items-center gap-2 text-xs text-ink-700">
+        {/* 「含关联主播」只在选了主播时才有意义（没选 = 全部主播，本来就含子账号）：没选时置灰并禁用。 */}
+        <label
+          className={`flex h-8 items-center gap-2 text-xs ${noAccountSelected ? 'cursor-not-allowed text-ink-400' : 'cursor-pointer text-ink-700'}`}
+        >
           <input
             type="checkbox"
             checked={value.includeChildren}
-            onChange={(e) => onChange({ ...value, includeChildren: e.target.checked })}
-            className={`h-4 w-4 accent-primary ${FOCUS_RING}`}
+            disabled={noAccountSelected}
+            onChange={(e) => {
+              const includeChildren = e.target.checked
+              onChange((f) => ({ ...f, includeChildren }))
+            }}
+            className={`h-4 w-4 accent-primary disabled:opacity-50 ${FOCUS_RING}`}
           />
           {t('shotLibIncludeChildren')}
         </label>
 
         <div className="flex min-w-0 basis-full flex-wrap items-end gap-3 sm:basis-auto">
           <div className="min-w-0 flex-1 sm:w-40 sm:flex-none">
-            <Field label={t('shotLibFrom')}>
-              <Input
-                type="date"
-                value={value.from}
-                max={value.to || undefined}
-                onChange={(e) => onChange({ ...value, from: e.target.value })}
-              />
-            </Field>
+            {/* 不再给输入框设 min / max：起止颠倒时提交环节会交换两端，两个框都显示交换后的值。 */}
+            <DateField label={t('shotLibFrom')} value={value.from} onCommit={(v) => onChange((f) => withDate(f, 'from', v))} />
           </div>
           <div className="min-w-0 flex-1 sm:w-40 sm:flex-none">
-            <Field label={t('shotLibTo')}>
-              <Input
-                type="date"
-                value={value.to}
-                min={value.from || undefined}
-                onChange={(e) => onChange({ ...value, to: e.target.value })}
-              />
-            </Field>
+            <DateField label={t('shotLibTo')} value={value.to} onCommit={(v) => onChange((f) => withDate(f, 'to', v))} />
           </div>
           <Button
             variant="ghost"
             size="md"
             disabled={!value.from && !value.to}
-            onClick={() => onChange({ ...value, from: '', to: '' })}
+            onClick={() => onChange((f) => ({ ...f, from: '', to: '' }))}
           >
             {t('shotLibClearDates')}
           </Button>
@@ -210,7 +250,7 @@ export default function ShotFilterBar({
           )}
           {value.competitorIds.length > 0 && (
             <div className="flex justify-end">
-              <Button variant="ghost" size="sm" onClick={() => onChange({ ...value, competitorIds: [] })}>
+              <Button variant="ghost" size="sm" onClick={() => onChange((f) => ({ ...f, competitorIds: [] }))}>
                 {t('shotLibAccountsClear')}
               </Button>
             </div>

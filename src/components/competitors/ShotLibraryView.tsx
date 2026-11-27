@@ -10,14 +10,10 @@ import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
 import { qualityDisplay, qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
-import { lightboxDateKey, mergePage, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
-import {
-  defaultRangeFilters,
-  needsDefaultRange,
-  readFilters,
-  toQuery,
-  type ShotLibraryFilters,
-} from '@/lib/competitors/shotLibraryUrl'
+import { firstNewShotId, lightboxDateKey, mergePage, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
+import { applyFilterEdit } from '@/lib/competitors/shotLibraryEdit'
+import { describeStatus } from '@/lib/competitors/shotLibraryStatus'
+import { readFilters, toQuery, type ShotLibraryFilters } from '@/lib/competitors/shotLibraryUrl'
 import { regionTimeZone } from '@/lib/competitors/liveSessions'
 import { normalizeRegion } from '@/lib/competitors/regions'
 import { timeZoneForLocale } from '@/lib/time/localeZone'
@@ -30,9 +26,13 @@ import QualityBadge from './QualityBadge'
 // 格子是 overflow-hidden 的全出血容器，FOCUS_RING 的 offset 会被裁掉，改用 ring-inset（同 ShotAlbum）。
 const CELL_FOCUS_RING = 'focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-ring focus-visible:ring-inset'
 
-/** 改网址但不触发服务端重取；筛选不留历史（同 org/searchParams.ts 的 replace 模式）。 */
-function writeFilters(f: ShotLibraryFilters): void {
-  const qs = toQuery(f).toString()
+/**
+ * 改网址但不触发服务端重取；筛选不留历史（同 org/searchParams.ts 的 replace 模式）。
+ * 底子取地址栏此刻的值（同 CompetitorLiveView.setQuery），不取渲染时的筛选：replaceState 同步生效，
+ * useSearchParams 要等下一次渲染才跟上，连点两下时第二下得在第一下的结果上再改。
+ */
+function editFilters(edit: (f: ShotLibraryFilters) => ShotLibraryFilters): void {
+  const qs = applyFilterEdit(window.location.search, edit)
   window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`)
 }
 
@@ -47,21 +47,15 @@ async function fetchPage(query: string, cursor: string | null, signal: AbortSign
 
 type Status = 'loading' | 'ready' | 'error'
 
-export default function ShotLibraryView({ options, today }: { options: CompetitorOption[]; today: string }) {
+export default function ShotLibraryView({ options }: { options: CompetitorOption[] }) {
   const t = useTranslations('competitors')
   const tCommon = useTranslations('common')
   const locale = useLocale()
   const params = useSearchParams()
 
-  // 首次进入且网址没带日期：把最近 30 天写进网址，写完再查（不先发一个不限日期的请求）。
-  const needsDefault = needsDefaultRange(params)
+  // 默认的最近 30 天由服务端页面跳转补进网址（见 page.tsx），这里只读网址，不再挂载后改网址再等它同步。
   const filters = useMemo(() => readFilters(new URLSearchParams(params.toString())), [params])
   const query = useMemo(() => toQuery(filters).toString(), [filters])
-
-  useEffect(() => {
-    if (!needsDefault) return
-    writeFilters(defaultRangeFilters(filters, today))
-  }, [needsDefault, filters, today])
 
   const [groups, setGroups] = useState<ShotGroup[]>([])
   const [nextCursor, setNextCursor] = useState<string | null>(null)
@@ -73,6 +67,14 @@ export default function ShotLibraryView({ options, today }: { options: Competito
   const [reloadToken, setReloadToken] = useState(0)
   const [open, setOpen] = useState<{ groupKey: string; shotId: string } | null>(null)
 
+  // 读屏状态播报：始终挂着的 aria-live 节点，只改文字（新插入就带字的节点读屏往往不念）。
+  // 同时是焦点的落脚点：点重试 / 加载更多会让按钮卸载或禁用，焦点会掉回 body；见 focusStatus 与翻页后的 effect。
+  const statusRef = useRef<HTMLParagraphElement>(null)
+  const focusStatus = () => statusRef.current?.focus({ preventScroll: true })
+  // 用户点「加载更多 / 重试」时记下翻页前已有的截图 id；翻页完成后把焦点送到第一张新加载的缩略图。
+  const focusAfterLoadRef = useRef<Set<string> | null>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+
   // 当前这组筛选的请求控制器：换筛选时整组作废，在途的首页与翻页请求一起取消。
   const ctrlRef = useRef<AbortController | null>(null)
   // 正在翻页的那组控制器；只认同一组，防止旧筛选的收尾把新筛选的「翻页中」标记清掉。
@@ -81,7 +83,6 @@ export default function ShotLibraryView({ options, today }: { options: Competito
   const cursorQueryRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (needsDefault) return
     const ctrl = new AbortController()
     ctrlRef.current = ctrl
     // 不清 groups：上一批结果继续显示到新页到达。旧游标属于旧查询，必须作废，否则会拿旧游标去翻新筛选。
@@ -89,6 +90,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
     setStatus((s) => (s === 'ready' ? s : 'loading'))
     setRefreshing(true)
     setMoreStatus('idle')
+    focusAfterLoadRef.current = null
     setOpen(null)
     // 过期响应：换筛选时清理函数会 abort 上一组的控制器，较慢的旧响应回来时 aborted 为真、直接丢弃，
     // 不会覆盖较新查询的结果（fetch 被 abort 后本身也会 reject，走下面 catch 里同一道判断）。
@@ -108,13 +110,20 @@ export default function ShotLibraryView({ options, today }: { options: Competito
         setRefreshing(false)
       })
     return () => ctrl.abort()
-  }, [query, reloadToken, needsDefault])
+  }, [query, reloadToken])
 
-  const loadMore = useCallback(() => {
+  // fromUser：来自「加载更多 / 重试」点击（触底自动加载不抢焦点）。
+  const loadMore = useCallback((fromUser = false) => {
     const ctrl = ctrlRef.current
     if (!ctrl || ctrl.signal.aborted || !nextCursor || loadingMoreRef.current === ctrl) return
     // 游标只对产生它的那条查询有效：换筛选后新首页到达之前，不拿旧游标去翻新查询。
     if (cursorQueryRef.current !== query) return
+    if (fromUser) {
+      // 被点的按钮（或重试所在的错误块）马上就会禁用 / 卸载：焦点先落到常驻的状态节点上（读出「正在加载」），
+      // 新一页到达后再由下面的 effect 挪到第一张新缩略图。
+      focusAfterLoadRef.current = new Set(groups.flatMap((g) => g.shots.map((s) => s.id)))
+      focusStatus()
+    }
     loadingMoreRef.current = ctrl
     setMoreStatus('loading')
     fetchPage(query, nextCursor, ctrl.signal)
@@ -130,7 +139,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
       .finally(() => {
         if (loadingMoreRef.current === ctrl) loadingMoreRef.current = null
       })
-  }, [query, nextCursor])
+  }, [query, nextCursor, groups])
 
   // 触底加载：哨兵进入视口（提前 600px）就取下一页。失败后不自动重试，等用户点重试。
   const sentinelRef = useRef<HTMLDivElement>(null)
@@ -139,16 +148,29 @@ export default function ShotLibraryView({ options, today }: { options: Competito
     const el = sentinelRef.current
     if (!el || !canAutoLoad || typeof IntersectionObserver === 'undefined') return
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) loadMore()
+      if (entries.some((e) => e.isIntersecting)) loadMore(false)
     }, { rootMargin: '600px 0px' })
     io.observe(el)
     return () => io.disconnect()
   }, [canAutoLoad, loadMore])
 
+  // 翻页结束（成功 / 失败）后落焦点，只在用户点击触发的那一次生效：
+  // 成功 → 第一张新加载的缩略图（没有新图就留在状态节点）；失败 → 焦点留在状态节点，错误块（role=alert）自己会播报，
+  // 重试按钮仍在后面一个 Tab 的位置。换筛选时在上面的 effect 里清掉，不会带到下一组结果上。
+  useEffect(() => {
+    const prevIds = focusAfterLoadRef.current
+    if (!prevIds || moreStatus === 'loading') return
+    focusAfterLoadRef.current = null
+    if (moreStatus === 'error') return
+    const id = firstNewShotId(groups, prevIds)
+    const thumb = id ? listRef.current?.querySelector<HTMLElement>(`[data-shot-id="${id}"]`) : null
+    if (thumb) thumb.focus()
+    else focusStatus()
+  }, [groups, moreStatus])
+
   const optionById = useMemo(() => new Map(options.map((o) => [o.id, o])), [options])
   const fallbackZone = timeZoneForLocale(locale)
   const zoneOf = (c: CompetitorOption | undefined) => regionTimeZone(c?.region, fallbackZone)
-  const nf = useMemo(() => new Intl.NumberFormat(locale), [locale])
 
   const openGroup = open ? groups.find((g) => g.key === open.groupKey) : undefined
   const openCompetitor = openGroup ? optionById.get(openGroup.competitorId) : undefined
@@ -178,7 +200,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
         parts.push(t('shotLibDuration', { value: h > 0 ? t('liveDurationHm', { h, m }) : t('liveDurationM', { m }) }))
       }
     }
-    if (info?.likes != null) parts.push(t('shotLibLikes', { count: nf.format(info.likes) }))
+    if (info?.likes != null) parts.push(t('shotLibLikes', { count: info.likes }))
     const tiers = g.tiers.map((x) => qualityDisplay(x, t))
     if (g.hasUnknown) tiers.push(t('qualityUnknown'))
     if (tiers.length > 0) parts.push(t('shotLibQualityOf', { tier: tiers.join(' · ') }))
@@ -186,21 +208,46 @@ export default function ShotLibraryView({ options, today }: { options: Competito
     return parts
   }
 
+  const shotCount = groups.reduce((n, g) => n + g.shots.length, 0)
+  const live = describeStatus({ status, refreshing, moreStatus, groupCount: groups.length, shotCount })
+  const statusText =
+    live.kind === 'loading' ? t('shotLibStatusLoading')
+    : live.kind === 'refreshing' ? t('shotLibRefreshing')
+    : live.kind === 'loadingMore' ? t('shotLibStatusLoadingMore')
+    : live.kind === 'empty' ? t('shotLibEmpty')
+    : live.kind === 'results' ? t('shotLibStatusResults', { shots: live.shots, groups: live.groups })
+    : ''
+
   return (
     <div className="min-w-0 space-y-4">
-      <ShotFilterBar options={options} value={filters} onChange={writeFilters} />
+      <ShotFilterBar options={options} value={filters} onChange={editFilters} />
 
-      {/* 没有任何结果可看（首次进入 / 出错重试 / 上一批是空的）才用整块加载态；有结果时换筛选保留旧结果。 */}
-      {(status === 'loading' || (status === 'ready' && groups.length === 0 && refreshing)) && <LoadingState />}
+      {/* 常驻的读屏播报区（视觉隐藏）：加载 / 空 / 结果数 / 翻页的变化都只改这里的文字；出错由下面 ErrorState 的 role=alert 播报。 */}
+      <p ref={statusRef} role="status" aria-live="polite" aria-atomic="true" tabIndex={-1} className="sr-only focus:outline-none">
+        {statusText}
+      </p>
+
+      {/* 没有任何结果可看（首次进入 / 出错重试 / 上一批是空的）才用整块加载态；有结果时换筛选保留旧结果。
+          骨架自带的 role=status 是新插入的节点、播报不可靠，且状态已由上面的常驻节点负责，这里对读屏隐藏免得重复。 */}
+      {(status === 'loading' || (status === 'ready' && groups.length === 0 && refreshing)) && (
+        <div aria-hidden="true"><LoadingState /></div>
+      )}
       {status === 'error' && (
-        <ErrorState title={t('shotLibLoadFailed')} onRetry={() => setReloadToken((n) => n + 1)} />
+        <ErrorState
+          title={t('shotLibLoadFailed')}
+          onRetry={() => {
+            // 重试按钮点完就随错误块卸载：焦点先落到常驻的状态节点（读出「正在加载」），不掉回 body。
+            focusStatus()
+            setReloadToken((n) => n + 1)
+          }}
+        />
       )}
       {status === 'ready' && groups.length === 0 && !refreshing && (
         <EmptyState icon={<ImageOff strokeWidth={1.5} />} title={t('shotLibEmpty')} hint={t('shotLibEmptyHint')} />
       )}
 
       {status === 'ready' && groups.length > 0 && refreshing && (
-        <p role="status" className="flex items-center gap-1.5 text-xs text-ink-500">
+        <p className="flex items-center gap-1.5 text-xs text-ink-500">
           <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
           {t('shotLibRefreshing')}
         </p>
@@ -208,6 +255,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
 
       {status === 'ready' && groups.length > 0 && (
         <div
+          ref={listRef}
           aria-busy={refreshing}
           // 新结果在途：旧结果变暗并整块不可点 / 不可聚焦（inert），免得点开一张马上要被换掉的图。
           inert={refreshing}
@@ -216,11 +264,12 @@ export default function ShotLibraryView({ options, today }: { options: Competito
           {groups.map((g) => {
             const c = optionById.get(g.competitorId)
             const name = c ? competitorName(c) : g.competitorId.slice(0, 8)
-            const headingId = `shot-group-${g.key.replace(/[^A-Za-z0-9_-]/g, '_')}`
+            // 不用 <section aria-labelledby>：几十个只以账号名命名的同名地标对读屏没有区分度，
+            // 用普通 div + 标题就够（标题可跳转，场次的开播时间等紧随其后的信息行里读得到）。
             return (
-              <section key={g.key} aria-labelledby={headingId} className="min-w-0">
+              <div key={g.key} className="min-w-0">
                 <div className="mb-2 min-w-0">
-                  <h2 id={headingId} className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm font-semibold text-ink-900">
+                  <h2 className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm font-semibold text-ink-900">
                     <span className="truncate">{name}</span>
                     {c && <span className="text-xs font-normal text-ink-400">@{c.handle}</span>}
                   </h2>
@@ -237,6 +286,7 @@ export default function ShotLibraryView({ options, today }: { options: Competito
                         <button
                           type="button"
                           aria-label={t('shotLibOpenShot', { name, time, tier: qualityDisplayWithAuto(tier, s.quality_auto, t) })}
+                          data-shot-id={s.id}
                           onClick={() => setOpen({ groupKey: g.key, shotId: s.id })}
                           className={`block h-full w-full ${CELL_FOCUS_RING}`}
                         >
@@ -251,16 +301,16 @@ export default function ShotLibraryView({ options, today }: { options: Competito
                     )
                   })}
                 </ul>
-              </section>
+              </div>
             )
           })}
 
           <div ref={sentinelRef} aria-hidden="true" />
           {refreshing ? null : moreStatus === 'error' ? (
-            <ErrorState title={t('shotLibLoadFailed')} onRetry={loadMore} />
+            <ErrorState title={t('shotLibLoadFailed')} onRetry={() => loadMore(true)} />
           ) : nextCursor !== null ? (
             <div className="flex justify-center">
-              <Button variant="secondary" size="sm" loading={moreStatus === 'loading'} onClick={loadMore}>
+              <Button variant="secondary" size="sm" loading={moreStatus === 'loading'} onClick={() => loadMore(true)}>
                 {moreStatus === 'loading' ? tCommon('loading') : t('shotLibLoadMore')}
               </Button>
             </div>
