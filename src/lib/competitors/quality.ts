@@ -120,6 +120,29 @@ export function qualityDisplayWithAuto(
   return auto === true && tier != null ? `${base} · ${translate('qualityAuto')}` : base
 }
 
+/** qualityBadgeText 要翻译的文案键：档位 / 未知 / 自动，加上带占位符的「清晰度：{tier}」。 */
+export type QualityBadgeKey = QualityDisplayKey | 'shotLibQualityOf'
+
+/**
+ * 清晰度角标的文字。清晰度是每张图自己的属性，所以画面上的文字也带「清晰度」字样（shotLibQualityOf），
+ * 不能只写一个「未知」——用户在缩略图和灯箱里看到单独一个「未知」认不出那是清晰度。
+ * - full：悬停提示与读屏文字，总带「自动」标记（auto === true 且档位读到了）。
+ * - visible：画面上的文字，同样带「清晰度：」前缀；缩略图（showAuto = false）不画「 · 自动」以免堆字，灯箱（showAuto）才画。
+ */
+export function qualityBadgeText(
+  tier: QualityTier | null | undefined,
+  auto: boolean | null | undefined,
+  showAuto: boolean,
+  translate: (key: QualityBadgeKey, values?: { tier: string }) => string,
+): { visible: string; full: string } {
+  const withAuto = qualityDisplayWithAuto(tier, auto, translate)
+  const tierOnly = showAuto ? withAuto : qualityDisplay(tier, translate)
+  return {
+    visible: translate('shotLibQualityOf', { tier: tierOnly }),
+    full: translate('shotLibQualityOf', { tier: withAuto }),
+  }
+}
+
 /**
  * 一张截图的档位，缺字段一律当未知（null）。迁移还没跑时 `select *` 的行根本没有 quality_tier，
  * 值是 undefined 而不是 null；凡是取档位去分支或喂给文案的地方都走这里，别直接读 shot.quality_tier。

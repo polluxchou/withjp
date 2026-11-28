@@ -296,8 +296,9 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
                           {/* eslint-disable-next-line @next/next/no-img-element -- 同 ShotAlbum：外部存储的截图直出，不过图片优化 */}
                           <img src={s.image_url} alt="" className="h-full w-full object-cover" loading="lazy" />
                         </button>
-                        {/* 清晰度已写进按钮的名称（含「自动」），角标只给眼睛看，读屏不再重复念一遍。 */}
-                        <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1">
+                        {/* 清晰度已写进按钮的名称（含「自动」），角标只给眼睛看，读屏不再重复念一遍。
+                            角标带「清晰度：」字样（每张图自己的属性），窄缩略图上限宽截断，不溢出格子。 */}
+                        <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 flex max-w-[calc(100%-0.5rem)]">
                           <QualityBadge tier={tier} auto={s.quality_auto} />
                         </span>
                       </li>
