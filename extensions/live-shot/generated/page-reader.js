@@ -52,8 +52,8 @@ export const PROBE_CONFIG = {
 
 // chrome.scripting.executeScript 会把这个函数序列化后注入页面，所以它必须自包含。
 // 必须在 ISOLATED world 执行（executeScript 默认即是），不要改成 MAIN。
-export function readLivePage(cfg) {
-  return (function (win, doc, cfg) {
+export async function readLivePage(cfg) {
+  return (async function (win, doc, cfg) {
   var probeFactory = function (win, doc, cfg) {
   // 复用判据带上配置本身，不只看 version。改了选择器却忘了改版本号的话，页面里
   // 那个旧探针会被"复用"、静默沿用旧配置 —— 2026-09-16 真机运行就栽在这：
@@ -418,6 +418,302 @@ export function readLivePage(cfg) {
     clip: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
   }
 }
+  var qualityFactory = function (win, doc) {
+  var POLL_MS = 50
+  var PANEL_MS = 1000
+  var SUBMENU_MS = 1000
+  var LEAVE_MS = 1500
+  var RETRY_LEAVE_MS = 500
+  var SETTLE_MS = 300
+  var CLEANUP_POLL_MS = 200
+  var CLEANUP_MAX_MS = 10000
+  var HOVER_MS = 2000
+  var READ_HARD_MS = 5500
+  var HIDE_CSS = "[role=\"dialog\"][class*=\"tux-popover\"]{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}"
+  var POPOVER_SEL = "[role=\"dialog\"][class*=\"tux-popover\"]"
+  // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
+  var TIER_RE = /^(?:original|(\d{3,4})p(\d{2,3})?)$/
+  var LABEL_RE = /quality|画质|畫質|画質|清晰度/i
+  // 后面不能紧跟英文字母：automatic / autoplay 不是 Auto
+  var AUTO_RE = /^(?:auto|自动|自動|オート)(?![a-z])/i
+  var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\s*[（(]\s*([^）)]*?)\s*[）)]$/i
+  // mousemove 刻意留在悬停序列里、发给哪些目标也不变：它会不会顺带唤出播放器底部控制栏（进而出现在截图里），
+  // 只能在真实直播间里判断（见 docs/competitors.md §12.1 的真机核对清单），单测判断不了
+  var HOVER = [['pointerover', true], ['pointerenter', false], ['mouseover', true], ['mouseenter', false], ['mousemove', true]]
+  var LEAVE = [['pointerout', true], ['pointerleave', false], ['mouseout', true], ['mouseleave', false]]
+  // 重试离开时往页面 body 发一次指针移动（不带坐标 = 默认 (0,0)，页面左上角）：floating-ui 这类弹层在 document 上听 mousemove 判断指针是否已离开
+  var MOVE_AWAY = [['pointermove', true], ['mousemove', true]]
+
+  function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
+  function parseTier(raw) {
+    var v = String(raw || '').trim().toLowerCase()
+    return TIER_RE.test(v) ? v : null
+  }
+  function isAuto(raw) { return AUTO_RE.test(String(raw || '').trim()) }
+  function snapshot(list) { return Array.prototype.slice.call(list || []) }
+
+  // 真实时钟：performance.now()，没有就 Date.now()；两样都没有才退回「累计请求的等待时长」
+  var clockFn = null
+  try {
+    if (win.performance && typeof win.performance.now === 'function') clockFn = function () { return win.performance.now() }
+    else if (win.Date && typeof win.Date.now === 'function') clockFn = function () { return win.Date.now() }
+  } catch (e) { clockFn = null }
+
+  return async function readQuality() {
+    var virt = 0
+    function now() { return clockFn ? clockFn() : virt }
+    function sleep(ms) { virt += ms; return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
+    // 悬停阶段（等面板、等子菜单）的截止；离开阶段第一段总有自己完整的 LEAVE_MS，重试那段不越过硬上界
+    var started = now()
+    var hoverDeadline = started + HOVER_MS
+    var hardDeadline = started + READ_HARD_MS
+    // 先立刻查一次（面板可能已是展开态），再每 POLL_MS 查一次；到 maxMs 或悬停阶段截止就停（按真实经过的时间）
+    async function waitFor(fn, maxMs) {
+      var end = Math.min(now() + maxMs, hoverDeadline)
+      var v = fn()
+      if (v) return v
+      while (now() < end) {
+        await sleep(Math.max(1, Math.min(POLL_MS, end - now())))
+        v = fn()
+        if (v) return v
+      }
+      return null
+    }
+    // 事件形状就是真实直播间核对时用的那一种（quality-recon.md 2.7 / 2.8：展开、收回、不闪都在这个形状下验证过）：
+    // 只有 bubbles（over/out/move 冒泡，enter/leave 不冒泡）、cancelable（与 bubbles 相同）、composed；
+    // 不带 view、pointerType、button，也不带坐标（clientX/Y 取默认 0）。刻意不带坐标：离开事件若带着齿轮中心的坐标，
+    // floating-ui safePolygon 一类的逻辑会认为指针还在参照元素里、面板不关；悬停时的 mousemove 带上播放器内的坐标
+    // 也可能唤出底部控制栏。没验证过的形状不用。
+    // 每个事件各自 try：某一种事件构造器抛错，不能让同一目标后面的事件也发不出去
+    function fire(target, seq) {
+      for (var i = 0; i < seq.length; i++) {
+        try {
+          var name = seq[i][0], bubbles = seq[i][1]
+          var Ctor = name.indexOf('pointer') === 0 ? (win.PointerEvent || win.MouseEvent) : win.MouseEvent
+          target.dispatchEvent(new Ctor(name, { bubbles: bubbles, cancelable: bubbles, composed: true }))
+        } catch (e) {}
+      }
+    }
+    // 逐个目标各自 try：齿轮与祖先任何一个分发抛错，不能让另一个、更不能让后面的离开事件也发不出去
+    function fireAll(targets, seq) {
+      for (var i = 0; i < targets.length; i++) { if (targets[i]) { try { fire(targets[i], seq) } catch (e) {} } }
+    }
+    // 齿轮：页面上只有一个就是它。PK / 连麦布局可能有多个：优先 [data-e2e="player-settings"] 里的，
+    // 再从主 video（第一个 <video>）往上找，最先包住某个齿轮的那一层里的那个；都对不上就退回第一个
+    function pickGear() {
+      var gears = snapshot(doc.querySelectorAll('[data-e2e="control-setting"]'))
+      if (!gears.length) return doc.querySelector('[data-e2e="player-settings"]')
+      if (gears.length === 1) return gears[0]
+      var pool = []
+      for (var i = 0; i < gears.length; i++) { if (gears[i].closest && gears[i].closest('[data-e2e="player-settings"]')) pool.push(gears[i]) }
+      if (!pool.length) pool = gears
+      try {
+        var video = doc.querySelector('video')
+        for (var n = video ? video.parentNode : null; n && typeof n.contains === 'function'; n = n.parentNode) {
+          for (var j = 0; j < pool.length; j++) { if (n.contains(pool[j])) return pool[j] }
+        }
+      } catch (e) {}
+      return gears[0]
+    }
+    function popoverOf(n) { return n && n.closest ? n.closest(POPOVER_SEL) : null }
+    function isNew(p) { return preExisting.indexOf(p) < 0 }
+    // Quality 行：必须在 POPOVER_SEL 弹层里（隐藏样式只藏得住、关闭等待只等得到这种弹层），并且这个弹层是设置面板
+    // （行在 .setting-menu 里）或悬停之后才出现的——页面上别的菜单里长得像的行不算；menuitem 里有 .text-UIText3 值节点且值非空。
+    // 两遍找：
+    //   第一遍只认标签命中多语言词（LABEL_RE）的行——Orientation 之类别的设置行值也可能是 Auto，不能因为值长得像就被当成画质；
+    //   第一遍一行都没有（界面语言不在词表里）才走第二遍：值是档位/auto 格式的行，且整个面板里这样的行恰好一行才采信，
+    //   有两行以上就是有歧义，返回 null（不猜）
+    function findRow() {
+      var rows = doc.querySelectorAll('[role="menuitem"]') || []
+      var byValue = []
+      for (var i = 0; i < rows.length; i++) {
+        var pop = popoverOf(rows[i])
+        if (!pop) continue
+        var inMenu = rows[i].closest ? rows[i].closest('.setting-menu') : null
+        if (!inMenu && !isNew(pop)) continue
+        var valueNode = rows[i].querySelector('.text-UIText3')
+        if (!valueNode) continue
+        var value = textOf(valueNode)
+        if (!value) continue
+        var label = textOf(rows[i]).replace(value, '')
+        if (LABEL_RE.test(label)) return { row: rows[i], value: value }
+        if (parseTier(value) || isAuto(value)) byValue.push({ row: rows[i], value: value })
+      }
+      return byValue.length === 1 ? byValue[0] : null
+    }
+    function radios() { return doc.querySelectorAll('[role="menuitemradio"]') || [] }
+    // 悬停之前就已经在页面上的弹层 / 单选项（别的功能的、常驻的）：只在本地数组里记着，不改页面 DOM、不打标记。
+    // 等关闭时忽略它们，免得一个无关的常驻弹层让每次读取都等满 LEAVE_MS。
+    // 已知局限：隐藏样式 HIDE_CSS 的选择器分不出哪个是我们打开的、哪个是原本就有的（不碰 DOM 就分不了），
+    // 所以读取期间那个无关的常驻弹层也会被一并透明化；撤样式后立刻恢复，不留痕迹。
+    var preExisting = []
+    var preRadios = []
+    // 弹层（设置面板或子菜单）与单选项都不在了；读取之前就有的不算
+    function popoversGone() {
+      var ps = snapshot(doc.querySelectorAll(POPOVER_SEL))
+      for (var i = 0; i < ps.length; i++) { if (preExisting.indexOf(ps[i]) < 0) return false }
+      var rs = radios()
+      for (var j = 0; j < rs.length; j++) { if (preRadios.indexOf(rs[j]) < 0) return false }
+      return true
+    }
+    // 原本就开着的弹层若正是我们读到的那个（行或勾选项就在里面），说明它是被我们的悬停撑着的，
+    // 关闭时必须等它，不能当成无关的常驻弹层
+    function claimOwn(node) {
+      var p = node && node.closest ? node.closest(POPOVER_SEL) : null
+      var k = p ? preExisting.indexOf(p) : -1
+      if (k >= 0) preExisting.splice(k, 1)
+      var r = node && node.getAttribute ? preRadios.indexOf(node) : -1
+      if (r >= 0) preRadios.splice(r, 1)
+    }
+    // 弹层要连续不在 settleMs 才返回 true（settleMs=0 = 一不在就返回）；最多等 maxMs（至少 floorMs），超出 floorMs 的部分不越过硬上界。
+    // 到点时弹层已经不在（只是还没连续够 settleMs）也算关了：没有可见的东西要藏
+    // floorMs：这段等待至少有这么久（悬停阶段拖得再久也吃不掉），其余部分不越过硬上界
+    async function waitGone(settleMs, maxMs, floorMs) {
+      var t0 = now()
+      var end = Math.max(t0 + floorMs, Math.min(t0 + maxMs, hardDeadline))
+      var calmSince = null
+      for (;;) {
+        if (popoversGone()) {
+          if (calmSince === null) calmSince = now()
+          if (now() - calmSince >= settleMs) return true
+        } else {
+          calmSince = null
+        }
+        if (now() >= end) return calmSince !== null
+        await sleep(Math.max(1, Math.min(POLL_MS, end - now())))
+      }
+    }
+    // 面板卡住：样式留在页面上，由这一个轮询负责撤——弹层一消失就撤，最多 CLEANUP_MAX_MS 后无论如何都撤并停掉自己。
+    // 只认这一次读取自己的样式节点与「读取前已有的弹层」，重叠的另一次读取有它自己的一份
+    function deferCleanup(st) {
+      var started = now()
+      var ticks = 0
+      var id = null
+      var finished = false
+      function finish() {
+        if (finished) return
+        finished = true
+        try { if (id !== null && id !== undefined) win.clearInterval(id) } catch (e) {}
+        try { if (st.parentNode) st.parentNode.removeChild(st) } catch (e) {}
+      }
+      function tick() {
+        ticks++
+        var gone = true
+        try { gone = popoversGone() } catch (e) { gone = true }
+        if (gone || ticks * CLEANUP_POLL_MS >= CLEANUP_MAX_MS || (clockFn && now() - started >= CLEANUP_MAX_MS)) finish()
+      }
+      try { id = win.setInterval(tick, CLEANUP_POLL_MS) } catch (e) { id = null }
+      if (id === null || id === undefined) finish()
+    }
+    function radioText(r) {
+      var sp = r.querySelector ? r.querySelector('span.flex.justify-between') : null
+      return textOf(sp) || textOf(r)
+    }
+    // 子菜单的勾选项：只看悬停之后才出现的弹层、或装着我们那行 Quality 的弹层里的单选项；
+    // 不在任何弹层里的单选项，读取前就有的不算。页面上原本就勾着的别的单选项（语言菜单之类）不会被误认
+    function checkedRadio() {
+      var rs = radios()
+      for (var i = 0; i < rs.length; i++) {
+        if (!(rs[i].getAttribute && rs[i].getAttribute('aria-checked') === 'true')) continue
+        var p = popoverOf(rs[i])
+        var ours = p ? (isNew(p) || (found && p.contains && p.contains(found.row))) : preRadios.indexOf(rs[i]) < 0
+        if (ours) return rs[i]
+      }
+      return null
+    }
+
+    // 没有齿轮就什么都不碰：连样式都不注入
+    var gear = pickGear()
+    if (!gear) return { quality: null, panelStuck: false }
+    var targets = [gear]
+    var anc = gear.closest ? gear.closest('[data-e2e="player-settings"]') : null
+    if (anc && anc !== gear) targets.push(anc)
+    var style = null
+    var inner = null
+    var found = null
+    var hovered = false
+    var stuck = false
+    var result = null
+    try {
+      style = doc.createElement('style')
+      style.textContent = HIDE_CSS
+      ;(doc.head || doc.documentElement).appendChild(style)
+      // 页面 CSP 拦了内联样式时 <style> 插得进去但 sheet 是 null：面板藏不住，就一个事件都不发（finally 撤掉这个空样式）
+      if (!style.sheet) return { quality: null, panelStuck: false }
+      hovered = true
+      // 悬停之前先记下已有的弹层（只存引用，不碰页面）
+      try { preExisting = snapshot(doc.querySelectorAll(POPOVER_SEL)); preRadios = snapshot(radios()) } catch (e0) { preExisting = []; preRadios = [] }
+      fireAll(targets, HOVER)
+      found = await waitFor(findRow, PANEL_MS)
+      if (found) {
+        claimOwn(found.row)
+        var tier = parseTier(found.value)
+        // 第一层直接写成 Auto(<档位>)（与子菜单勾选项同一种写法）：不必再进子菜单
+        var firstAuto = tier ? null : AUTO_TIER_RE.exec(found.value)
+        var firstAutoTier = firstAuto ? parseTier(firstAuto[1]) : null
+        if (tier) {
+          result = { tier: tier, auto: false }
+        } else if (firstAutoTier) {
+          result = { tier: firstAutoTier, auto: true }
+        } else if (isAuto(found.value)) {
+          // Auto：第一层只显示 Auto，实际档位在子菜单被勾选项的括号里。发给行里的 [aria-haspopup]，发给整行没用
+          inner = found.row.matches && found.row.matches('[aria-haspopup]') ? found.row : found.row.querySelector('[aria-haspopup]')
+          if (inner) {
+            fireAll([inner], HOVER)
+            var checked = await waitFor(checkedRadio, SUBMENU_MS)
+            claimOwn(checked)
+            var m = checked ? AUTO_TIER_RE.exec(radioText(checked)) : null
+            var t2 = m ? parseTier(m[1]) : null
+            result = t2 ? { tier: t2, auto: true } : null
+          }
+        }
+      }
+    } catch (e) {
+      result = null
+    } finally {
+      // 无论如何：分发离开事件、等弹层关掉（样式还在，关的过程中也看不见）、撤样式。
+      // 等的是弹层本身，不是 Quality 行：行没认出来（新标签、值为空、面板迟到）时也不能提前撤样式，
+      // 否则 popup 随后的 captureVisibleTab 会截到可见的面板。没认出行 = 弹层可能还没弹，要连续不在 settleMs 才放行。
+      // 第一轮没等到：再发一轮离开（这回也发给 Quality 行本身，外加一次页面左上角的指针移动——不点击），再等一小段。
+      // 还关不掉 = 卡住：样式不撤（面板仍然透明），交给 deferCleanup 稍后撤；读到的档位照样返回，panelStuck 报给 popup。
+      try {
+        if (hovered) {
+          var settle = found ? 0 : SETTLE_MS
+          fireAll([inner], LEAVE)
+          fireAll(targets, LEAVE)
+          var gone = await waitGone(settle, LEAVE_MS, LEAVE_MS)
+          if (!gone) {
+            fireAll([inner, found && found.row !== inner ? found.row : null], LEAVE)
+            fireAll(targets, LEAVE)
+            fireAll([doc.body || doc.documentElement], MOVE_AWAY)
+            gone = await waitGone(settle, RETRY_LEAVE_MS, 0)
+          }
+          if (!gone) stuck = true
+        }
+      } catch (e2) {}
+      if (stuck && style && style.parentNode) {
+        deferCleanup(style)
+      } else {
+        try { if (style && style.parentNode) style.parentNode.removeChild(style) } catch (e3) {}
+      }
+    }
+    // 卡住只说明面板没关、样式还压着它；档位是离开之前从我们自己的行/勾选项读的，照样返回
+    return { quality: result, panelStuck: stuck }
+  }
+}
+  // 画质：先读，且读完（面板已关、样式已撤；卡住时样式留着、面板仍透明）才往下走 —— 这一步最慢（最坏约 4s），而后面的画面矩形、
+  // 人数、缩放、宽度、capturedAt 都是「截图那一刻」的快照，必须在它之后量，否则读的时候页面动了就过期。
+  // 弹窗随后要 captureVisibleTab，也不能把面板截进去。单独一个 try：任何失败只让 quality 为 null
+  var quality = null
+  // 面板两轮离开都没关掉：档位照样用，隐藏样式留在页面上（面板仍透明）由页内轮询稍后撤，popup 据此提示
+  var panelStuck = false
+  try {
+    var q = await qualityFactory(win, doc)()
+    quality = q && q.quality ? q.quality : null
+    panelStuck = !!(q && q.panelStuck)
+  } catch (e) {
+    quality = null
+  }
   var clip = clipFactory(win, doc, { mute: false })
   // 探针装在一个临时宿主上而不是 window：读一次就扔，任何 window 上都不留 __lw——
   // 哪怕以后有人把注入改到 MAIN world，也碰不到分钟级采集器挂在页面上的那个 __lw
@@ -453,7 +749,10 @@ export function readLivePage(cfg) {
     viewerSource: sample ? sample.viewer_source : null,
     coLive: sample ? sample.co_live : null,
     // 侧栏读没读到、为什么没读到（liveProbe 的 co_live_status）；弹窗据此提示
-    coLiveStatus: sample && sample.co_live_status ? sample.co_live_status : null
+    coLiveStatus: sample && sample.co_live_status ? sample.co_live_status : null,
+    // { tier, auto } 或 null（读不到就是 null，绝不用视频高度去猜）
+    quality: quality,
+    panelStuck: panelStuck
   }
 })(window, document, cfg)
 }

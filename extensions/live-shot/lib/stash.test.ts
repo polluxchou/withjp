@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { STALE_AFTER_MS, STASH_MAX, evictionNotice, isStale, planInsert, shotKey, stampTime, stripOrder, tileTime } from './stash.js'
+import { STALE_AFTER_MS, STASH_MAX, evictionNotice, isStale, planInsert, shotKey, stampTime, stashReading, stripOrder, tileTime } from './stash.js'
 
 const TZ = 'Asia/Tokyo'
 const NOW = Date.UTC(2026, 9, 10, 3, 0) // 日本时间 2026-10-10 12:00
@@ -158,4 +158,47 @@ test('shotKey：截图时刻坏了、非正数或没有 handle → null（没法
   for (const c of [undefined, null, NaN, Infinity, '1760000000000', 9e15, 0, -1]) assert.equal(shotKey(shot('a', c)), null, String(c))
   assert.equal(shotKey(shot('a', NOW, '')), null)
   assert.equal(shotKey({ id: 'a', handle: 'x' }), null)
+})
+
+// IndexedDB 存取记录用的是结构化克隆：用它模拟「暂存再取出」
+const roundTrip = <T,>(x: T): T => structuredClone(x)
+const RAW = { capturedAt: NOW, viewer: '99', viewerSource: 'room', coLive: null, coLiveStatus: 'empty' }
+
+test('stashReading：清晰度随暂存记录存取不丢', () => {
+  const r = roundTrip(stashReading({ ...RAW, quality: { tier: '720p', auto: true } }))
+  assert.deepEqual(r.quality, { tier: '720p', auto: true })
+  assert.equal(r.capturedAt, NOW)
+  assert.equal(r.viewer, '99')
+})
+
+test('stashReading：没读到清晰度（缺失 / null / 形状不对）→ quality 为 null，其余字段照旧', () => {
+  for (const q of [undefined, null, 'x', 5, []]) {
+    const r = roundTrip(stashReading({ ...RAW, quality: q }))
+    assert.equal(r.quality, null)
+    assert.equal(r.viewerSource, 'room')
+    assert.equal(r.coLiveStatus, 'empty')
+  }
+  assert.equal(stashReading(RAW).quality, null)
+})
+
+test('stashReading：档位不是字符串 → 当没读到；auto 不是布尔 → null', () => {
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: 720, auto: true } }).quality, null)
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: '540p', auto: 'yes' } }).quality, { tier: '540p', auto: null })
+})
+
+test('stashReading：档位字符串不合格式（空串、空白、乱码）→ 整个 quality 为 null；合格的规范成小写去空白', () => {
+  for (const tier of ['', '   ', 'auto', '4k', 'abc', '720p 60', '0p', '12345p', 'toString']) {
+    assert.equal(stashReading({ ...RAW, quality: { tier, auto: true } }).quality, null, JSON.stringify(tier))
+  }
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: ' 720P60 ', auto: false } }).quality, { tier: '720p60', auto: false })
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: 'Original', auto: null } }).quality, { tier: 'original', auto: null })
+})
+
+test('stashReading：档位为 null 的清晰度整个存成 null（不留 auto: true 这种有标记没档位的残片）', () => {
+  for (const auto of [true, false, null, undefined]) {
+    assert.equal(stashReading({ ...RAW, quality: { tier: null, auto } }).quality, null)
+    assert.equal(roundTrip(stashReading({ ...RAW, quality: { tier: null, auto } })).quality, null)
+  }
+  assert.equal(stashReading({ ...RAW, quality: { auto: true } }).quality, null, '连 tier 键都没有')
+  assert.deepEqual(stashReading({ ...RAW, quality: { tier: '720p', auto: true } }).quality, { tier: '720p', auto: true }, '有档位照旧')
 })

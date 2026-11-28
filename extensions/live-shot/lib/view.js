@@ -3,8 +3,10 @@ import { handleFromLiveUrl } from './liveUrl.js'
 
 const SCALE_EPSILON = 1e-3
 
-export function readingState(handle, reading) {
+// timedOut：页内读取到点没返回（lib/timeout.js 的 ReadTimeoutError），单独说一句，别冒充「没找到直播画面」
+export function readingState(handle, reading, timedOut = false) {
   if (!handle) return { kind: 'error', message: '当前页不是直播间' }
+  if (timedOut === true) return { kind: 'error', message: '读取超时，请重试' }
   if (!reading || !reading.clip || !reading.clip.ready || !reading.clip.clip) {
     return { kind: 'error', message: '没找到直播画面' }
   }
@@ -54,6 +56,26 @@ export function coLiveLine(status, coLive) {
     default:
       return { text: '⚠ 同期没读到', tone: 'warn' }
   }
+}
+
+// 确认页上的清晰度一行：读到了写档位（自动档加 Auto），没读到写「未知」。只是提示，不拦上传。
+// 档位集合因直播间而异（720p、1080p60……），所以只认格式：original，或「高度p[帧率]」；
+// 与后台 parseQualityTier / DB check 同一个形状。非字符串（含 'toString' 这类原型键）一律当没读到。
+export const QUALITY_TIER_RE = /^(?:original|\d{3,4}p(?:\d{2,3})?)$/
+
+// 读清晰度时播放器设置面板两轮离开都没收起（页内读数的 panelStuck）：面板仍被透明样式压着、照常截图，
+// 但提醒人看一眼缩略图里有没有面板。只认 true，别的值一律不提示
+export function readingNotice(reading) {
+  if (!reading || reading.panelStuck !== true) return ''
+  return '⚠ 读清晰度时播放器设置面板没有及时收起（已保持透明），请看一眼缩略图里有没有面板'
+}
+
+export function qualityLine(quality) {
+  const raw = quality && typeof quality === 'object' ? quality.tier : null
+  const tier = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (!QUALITY_TIER_RE.test(tier)) return { text: '清晰度 未知', tone: '' }
+  const label = tier === 'original' ? 'Original' : tier
+  return { text: `清晰度 ${label}${quality.auto === true ? '（Auto）' : ''}`, tone: 'ok' }
 }
 
 // 上传响应 → 弹窗怎么显示、暂存区怎么处理。

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import { shotQualityTier } from './quality.ts'
 import { CAPTION_CLAMP_LINES, captionOverflowsClamp, shotOverlaySections } from './shotOverlay.ts'
 
 /** 人工上传：caption 是空串，两个直播态字段为 null。 */
@@ -15,14 +16,21 @@ const auto = {
 
 test('自动采集 + 可编辑 + 多张：渐变层四段全开', () => {
   assert.deepEqual(shotOverlaySections(auto, true, 3), {
-    live: true, caption: true, strip: true, edit: true, coLive: false, footer: true,
+    live: true, quality: true, caption: true, strip: true, edit: true, coLive: false, footer: true,
   })
 })
 
-test('只读 + 人工上传 + 仅此一张：渐变层整个不画，图上只剩日期胶囊', () => {
+test('只读 + 人工上传 + 仅此一张：渐变层只为清晰度一行而画', () => {
   assert.deepEqual(shotOverlaySections(manual, false, 1), {
-    live: false, caption: false, strip: false, edit: false, coLive: false, footer: false,
+    live: false, quality: true, caption: false, strip: false, edit: false, coLive: false, footer: true,
   })
+})
+
+test('没有直播态（在线人数、开播时刻都空）时仍有清晰度一行，未知要显示「未知」而不是不画', () => {
+  const s = shotOverlaySections(manual, false, 1)
+  assert.equal(s.live, false)
+  assert.equal(s.quality, true)
+  assert.equal(s.footer, true)
 })
 
 test('只读 + 人工上传 + 多张：胶片条必须留着，否则没法翻页', () => {
@@ -34,7 +42,7 @@ test('只读 + 人工上传 + 多张：胶片条必须留着，否则没法翻�
 
 test('人工上传 + 可编辑 + 仅此一张：只为编辑钮留渐变层', () => {
   const s = shotOverlaySections(manual, true, 1)
-  assert.deepEqual(s, { live: false, caption: false, strip: false, edit: true, coLive: false, footer: true })
+  assert.deepEqual(s, { live: false, quality: true, caption: false, strip: false, edit: true, coLive: false, footer: true })
 })
 
 test('caption 只有空白字符时不算有备注', () => {
@@ -57,7 +65,7 @@ test('只有开播时刻、没有在线人数：直播态照样成立', () => {
 
 test('没有选中项时全关：夹逼兜底期间不该渲染半层叠加', () => {
   assert.deepEqual(shotOverlaySections(null, true, 3), {
-    live: false, caption: false, strip: false, edit: false, coLive: false, footer: false,
+    live: false, quality: false, caption: false, strip: false, edit: false, coLive: false, footer: false,
   })
   assert.equal(shotOverlaySections(undefined, true, 3).footer, false)
 })
@@ -109,13 +117,19 @@ test('coLive 为 true：只读 + 人工上传 + 仅此一张也要画渐变层�
   assert.equal(s.caption, false)
 })
 
-test('coLive 省略或 false：返回值与改动前一致，footer 不受影响', () => {
+test('coLive 省略或 false：coLive 段不开，其余各段不受影响', () => {
   assert.deepEqual(shotOverlaySections(manual, false, 1), {
-    live: false, caption: false, strip: false, edit: false, coLive: false, footer: false,
+    live: false, quality: true, caption: false, strip: false, edit: false, coLive: false, footer: true,
   })
   assert.equal(shotOverlaySections(auto, true, 3, false).coLive, false)
 })
 
 test('没有选中项时 coLive 也不画：这一段的作用对象就是选中项', () => {
   assert.equal(shotOverlaySections(null, true, 3, true).coLive, false)
+})
+
+test('选中图没有 quality_tier 字段（迁移前的行）：清晰度一行照画，档位按未知（null）取，不是 undefined', () => {
+  const legacy = { ...manual } // 没有 quality_tier / quality_auto 键
+  assert.equal(shotOverlaySections(legacy, false, 1).quality, true)
+  assert.equal(shotQualityTier(legacy as { quality_tier?: string | null }), null)
 })

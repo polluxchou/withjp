@@ -3,13 +3,15 @@
 import { API_BASE, SUPABASE_ANON_KEY, SUPABASE_URL } from './config.local.js'
 import { PROBE_CONFIG, readLivePage } from './generated/page-reader.js'
 import { createApi } from './lib/api.js'
+import { CAPTURE, HISTORY, createBusyGate } from './lib/busy.js'
 import { cropRect } from './lib/crop.js'
 import { bumpShots, shotsToday } from './lib/day.js'
 import { historyOutcome, readErrorMessage, readHistoryModal } from './lib/history.js'
 import { handleFromLiveUrl } from './lib/liveUrl.js'
-import { evictionNotice, isStale, shotKey, stampTime, stripOrder, tileTime } from './lib/stash.js'
+import { evictionNotice, isStale, shotKey, stampTime, stashReading, stripOrder, tileTime } from './lib/stash.js'
 import { insertStash, listStash, markPartial, removeStash } from './lib/stashDb.js'
-import { coLiveLine, readingState, uploadOutcome } from './lib/view.js'
+import { HISTORY_READ_TIMEOUT_MS, HISTORY_UPLOAD_TIMEOUT_MS, READ_TIMEOUT_MS, isReadTimeout, withTimeout } from './lib/timeout.js'
+import { coLiveLine, qualityLine, readingNotice, readingState, uploadOutcome } from './lib/view.js'
 
 // Vercel 函数请求体上限 4.5MB（比后台 validateImage 的 5MB 小），编码目标留余量到 4MB
 const MAX_BYTES = 4 * 1024 * 1024
@@ -236,15 +238,24 @@ async function captureCrop(tab, reading) {
 
 // 每次截图（打开弹窗、「再截一张」「重试」「重新截」）都走这里。弹窗开着时插件仍有当前标签页的权限，
 // 不关弹窗就能再截一张；上一张没传的留在暂存区。截图过程中按钮收起、版面上移，双击的第二下会落到
-// 暂存区缩略图上——所以截图期间既不起第二次截图（Chrome 每秒最多截 2 次），也不打开确认页
-let capturing = false
+// 暂存区缩略图上——所以截图期间既不起第二次截图（Chrome 每秒最多截 2 次），也不打开确认页。
+// 同理，截图与「读开播记录」互斥（lib/busy.js）：读记录会让页面点开主播头像弹窗，进到截图里、
+// 或让页内读取看见别的弹层。截图期间「读开播记录」按钮置灰；读记录期间不起截图
+const gate = createBusyGate()
+const syncHistoryBtn = () => {
+  $('history-btn').disabled = gate.busy()
+}
 async function prepare() {
-  if (capturing) return
-  capturing = true
+  if (!gate.enter(CAPTURE)) {
+    if (gate.holder() === HISTORY) showNotice('正在读开播记录，读完再截')
+    return
+  }
+  syncHistoryBtn()
   try {
     await captureNow()
   } finally {
-    capturing = false
+    gate.leave(CAPTURE)
+    syncHistoryBtn()
   }
 }
 
@@ -261,15 +272,22 @@ async function captureNow() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   const handle = tab && tab.url ? handleFromLiveUrl(tab.url) : null
   let reading = null
+  let timedOut = false
   if (handle) {
     try {
-      const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readLivePage, args: [PROBE_CONFIG] })
+      // 页内读取自己有总截止；executeScript 本身卡住（页面无响应、标签页被冻结）时到点放弃，
+      // 弹窗说「读取超时，请重试」（与 executeScript 抛错的「没找到直播画面」分开），不让弹窗一直停在「读取中…」
+      const [res] = await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readLivePage, args: [PROBE_CONFIG] }),
+        READ_TIMEOUT_MS,
+      )
       reading = res ? res.result : null
-    } catch {
+    } catch (e) {
       reading = null
+      timedOut = isReadTimeout(e)
     }
   }
-  const st = readingState(handle, reading)
+  const st = readingState(handle, reading, timedOut)
   if (st.kind === 'error') return fail(handle, st.message, prepare)
 
   const shot = await captureCrop(tab, reading).catch(() => ({ error: '截图失败，可以重试' }))
@@ -288,13 +306,7 @@ async function captureNow() {
     id: crypto.randomUUID(),
     handle,
     blob: shot.blob,
-    reading: {
-      capturedAt: reading.capturedAt,
-      viewer: reading.viewer || null,
-      viewerSource: reading.viewerSource || null,
-      coLive: reading.coLive || null,
-      coLiveStatus: reading.coLiveStatus || null,
-    },
+    reading: stashReading(reading),
     partial: false,
   }
   let notice = ''
@@ -304,7 +316,8 @@ async function captureNow() {
     notice = '本地暂存失败，这张只能现在上传'
   }
   current = { item, state: 'ready', name: '', message: '' }
-  showNotice(notice)
+  // 面板卡住的提示排在最前：照常截了，但要人看一眼缩略图
+  showNotice([readingNotice(reading), notice].filter(Boolean).join('；'))
   await refreshStash()
   renderCurrent()
 }
@@ -411,6 +424,9 @@ function renderDetail(it, status = null, actionLabel = null) {
   const co = coLiveLine(rd.coLiveStatus, rd.coLive)
   $('detail-colive').textContent = co.text
   $('detail-colive').className = `line ${co.tone}`
+  const ql = qualityLine(rd.quality)
+  $('detail-quality').textContent = ql.text
+  $('detail-quality').className = `line ${ql.tone}`
   // 后台已有的放在「已过期」前面：过期了也能放心删；人数待补的仍按原来的提示走
   const st =
     status ||
@@ -531,18 +547,22 @@ async function setupHistory() {
   const handle = tab && tab.url ? handleFromLiveUrl(tab.url) : null
   $('history').hidden = !handle
   if (!handle) return
-  let busy = false
   $('history-btn').onclick = async () => {
-    if (busy) return
-    busy = true
-    $('history-btn').disabled = true
+    // 截图进行中（含页内读取与 captureVisibleTab）不动页面；同一件事也不重入
+    if (!gate.enter(HISTORY)) return
+    syncHistoryBtn()
     renderHistoryLines([{ text: '读取中…', tone: '' }])
     try {
       let read = null
+      // 页面无响应、标签页被冻结时 executeScript 可能一直不返回：到点放弃，finally 才放得掉互斥闸门
       try {
-        const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readHistoryModal })
+        const [res] = await withTimeout(
+          chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readHistoryModal }),
+          HISTORY_READ_TIMEOUT_MS,
+        )
         read = res ? res.result : null
-      } catch {
+      } catch (e) {
+        if (isReadTimeout(e)) return renderHistoryLines([{ text: '读取超时，请重试', tone: 'warn' }])
         read = null
       }
       if (!read || read.error) return renderHistoryLines([{ text: readErrorMessage(read && read.error), tone: 'warn' }])
@@ -554,8 +574,9 @@ async function setupHistory() {
       renderHistoryLines([{ text: '上传中…', tone: '' }])
       let r
       try {
-        r = await api.importHistory({ handle, text: read.text, timeZone: read.timeZone })
-      } catch {
+        r = await withTimeout(api.importHistory({ handle, text: read.text, timeZone: read.timeZone }), HISTORY_UPLOAD_TIMEOUT_MS)
+      } catch (e) {
+        if (isReadTimeout(e)) return renderHistoryLines([{ text: '上传超时，请重试', tone: 'warn' }])
         r = { status: 0, body: { data: null, error: 'network_error' } }
       }
       const out = historyOutcome(r, handle)
@@ -565,8 +586,8 @@ async function setupHistory() {
       }
       renderHistoryLines(out.lines)
     } finally {
-      busy = false
-      $('history-btn').disabled = false
+      gate.leave(HISTORY)
+      syncHistoryBtn()
     }
   }
 }

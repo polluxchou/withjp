@@ -63,9 +63,19 @@ function deps(): QuickShotDeps {
       // 双击/并发重试：两个请求都没查到旧截图、都往下写，后到的撞唯一索引——认领先到的那一行
       if (error?.code === '23505') {
         const id = await findShot(row.created_by, row.competitor_id, row.captured_at)
-        return id ? { id } : null
+        return id ? { id, existed: true } : null
       }
-      return null
+      // 错误码与信息交给服务层：缺清晰度两列时它会去掉这两个键重插一次，其余情况记日志后回 500（日志不含行内容）
+      return error ? { failed: { code: error.code ?? null, message: error.message } } : null
+    },
+    backfillQuality: async (shotId, quality) => {
+      // 只补还没有档位的旧行：条件写在 update 上（原子），并发时先到的读数不会被覆盖
+      const { error } = await db
+        .from('competitor_shots')
+        .update({ quality_tier: quality.tier, quality_auto: quality.auto })
+        .eq('id', shotId)
+        .is('quality_tier', null)
+      return error ? { code: error.code ?? null, message: error.message } : null
     },
     insertReadings: async (rows) => {
       // 重试时同一读数时刻会再来一次：撞唯一约束的行直接跳过，不让整批失败、不报假的 207

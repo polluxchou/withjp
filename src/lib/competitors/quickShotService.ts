@@ -3,6 +3,7 @@
 // 不 import 'next/server'，依赖全部注入，route.ts 只负责绑定真实依赖并转成 NextResponse，
 // 本文件由 node --test 直接跑。
 // 鉴权只认 Authorization: Bearer —— 调用方是浏览器扩展，没有后台网页的 Cookie。
+import { parseShotQuality, type QualityTier } from './quality.ts'
 import {
   QUICK_SHOT_TAG, bearerToken, buildReadings, indexByHandle, jstDayBounds, normalizeHandle, parseCoLive, parseShotKeys,
   parseViewerSource, parseViewerText, resolveCapturedAt, shotOnFor, toViewerCount, type CompetitorRef, type ReadingRow,
@@ -24,7 +25,25 @@ export interface ShotRow {
   viewer_count: number | null
   captured_at: string
   created_by: string
+  /**
+   * 截图时直播间的清晰度档位。读不到 / 非法 / 老扩展没传时这两个键整个省掉（不写 null），
+   * 绝不因它拒绝上传：迁移还没跑时库里没有这两列，带上未知列的 insert 会被 PostgREST 整个拒掉；
+   * 省掉键，「先上线网页、后跑迁移」期间的上传（含老扩展）就照常能写。读到档位时两个键一起写。
+   */
+  quality_tier?: QualityTier | null
+  quality_auto?: boolean | null
 }
+
+export type InsertShotResult =
+  | { id: string; existed?: boolean; failed?: undefined }
+  | { failed: { code: string | null; message: string } }
+  | null
+
+/**
+ * 库里还没有 quality_tier / quality_auto 两列（迁移还没跑）时 insert 的错误码：
+ * PostgREST 的 PGRST204（schema cache 里没这一列）、Postgres 的 42703（undefined_column）。
+ */
+const MISSING_COLUMN_CODES = new Set(['PGRST204', '42703'])
 
 export interface QuickShotDeps {
   /**
@@ -49,7 +68,21 @@ export interface QuickShotDeps {
     competitorIds: string[],
     capturedAtIsos: string[],
   ) => Promise<{ competitor_id: string; captured_at: string }[] | null>
-  insertShot: (row: ShotRow) => Promise<{ id: string } | null>
+  /**
+   * existed=true：insert 撞了唯一索引（双击 / 并发重试），返回的是先到的那一行的 id，这次并没有新写入。
+   * failed：insert 被库拒掉，带上错误码与信息（不含行内容），服务层据此判断是不是「库里还没有清晰度两列」；
+   * null：别的失败（如认领不到先到的那一行），不带可判断的信息。
+   */
+  insertShot: (row: ShotRow) => Promise<InsertShotResult>
+  /**
+   * 重复认领旧行时，给「还没有档位」的旧行补上这次读到的清晰度。
+   * 契约：只在旧行 quality_tier 仍为空时才写（原子的条件更新），已有档位绝不覆盖。
+   * 失败返回 `{ code, message }`（成功返回 null）；服务层只记日志，不影响上传结果。
+   */
+  backfillQuality: (
+    shotId: string,
+    quality: { tier: QualityTier; auto: boolean | null },
+  ) => Promise<{ code: string | null; message: string } | null>
   insertReadings: (rows: ReadingRow[]) => Promise<boolean>
   /**
    * created_by=userId、tag=live_manual、上传时刻 created_at 落在 [startIso, endIso) 的截图数；查询失败返回 null。
@@ -121,19 +154,24 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
     const shotOn = shotOnFor(capturedAt)
     // 当前房间人数原文同样过 16 字符闸门：超长按「没读到」处理，不喂给人数解析、不入库
     const viewerText = parseViewerText(form.get('viewer_text'))
+    // 清晰度只是附加信息：缺失、非法、越界都当没读到（两列 null），不影响上传
+    const quality = parseShotQuality(form.get('quality_tier'), form.get('quality_auto'))
 
     // 重试幂等：第一次其实全部写成功、只是响应在路上丢了，人点重试时同一读数时刻会再来一次——
     // 不重复传桶、不重复写截图；读数照常补写（route 层是 upsert 忽略重复），
     // 顺带把上次 207 没写进去的读数补上
     const existingId = await deps.findShot(user.id, target.id, capturedAtIso)
     let shotId: string
+    // 这次上传认领的是已有的行（重试命中旧截图，或并发时撞唯一索引认领了先到的行）
+    let claimedExisting = false
     if (existingId) {
       shotId = existingId
+      claimedExisting = true
     } else {
       const uploaded = await deps.uploadImage(SHOT_BUCKET, file)
       if (uploaded.url === null) return fail(500, 'upload_failed')
 
-      const shot = await deps.insertShot({
+      const row: ShotRow = {
         competitor_id: target.id,
         image_url: uploaded.url,
         shot_on: shotOn,
@@ -141,9 +179,35 @@ export function createQuickShotHandlers(deps: QuickShotDeps) {
         viewer_count: toViewerCount(viewerText),
         captured_at: capturedAtIso,
         created_by: user.id,
-      })
-      if (!shot) return fail(500, 'db_error')
+        ...(quality.tier === null ? {} : { quality_tier: quality.tier, quality_auto: quality.auto }),
+      }
+      let shot = await deps.insertShot(row)
+      // 部署顺序容错：网页先上线、迁移后跑，而扩展 0.4.0 已经在发档位——库里缺这两列时整条 insert 会被拒。
+      // 图已经传好了（不再传第二次），去掉两个质量键重插一次；档位只是附加信息，缺了不该让截图丢掉。
+      if (shot?.failed) {
+        console.error('[quick-shot] insertShot', shot.failed.code, shot.failed.message)
+        if (quality.tier !== null && shot.failed.code !== null && MISSING_COLUMN_CODES.has(shot.failed.code)) {
+          const { quality_tier: _t, quality_auto: _a, ...plain } = row
+          shot = await deps.insertShot(plain)
+          if (shot?.failed) console.error('[quick-shot] insertShot (without quality)', shot.failed.code, shot.failed.message)
+        }
+      }
+      if (!shot || shot.failed) return fail(500, 'db_error')
       shotId = shot.id
+      claimedExisting = shot.existed === true
+    }
+
+    // 旧行是没读到档位时写的（老扩展、或当时没读出来），这次读到了就补上；已有档位的行不动（条件更新由 dep 保证）。
+    // 只是附加信息：失败只记错误码与信息，不改变这次上传的成功响应。
+    if (claimedExisting && quality.tier !== null) {
+      const tier = quality.tier
+      let failed: { code: string | null; message: string } | null
+      try {
+        failed = await deps.backfillQuality(shotId, { tier, auto: quality.auto })
+      } catch (e) {
+        failed = { code: null, message: e instanceof Error ? e.message : 'backfillQuality threw' }
+      }
+      if (failed) console.error('[quick-shot] backfillQuality', failed.code, failed.message)
     }
 
     const readings = buildReadings({

@@ -18,6 +18,7 @@ import type {
 import { normalizeDescriptionBody } from './descriptions.ts'
 import { validateLiveSessionRows } from './liveHistory.ts'
 import { sortSummaries, type LiveSummary } from './liveSummaries.ts'
+import { withShotQuality } from './quality.ts'
 import { normalizeRegion, resolveNewRegion } from './regions.ts'
 import { scopedWriteAllowed, SCOPED_SELF_DELETE_TABLES } from '../auth/access-scope.ts'
 import { isValidShotDate } from './shotGrid.ts'
@@ -162,7 +163,7 @@ export async function getCompetitorBoard(
   return ok(assembleBoard(
     (compRes.data ?? []) as Competitor[],
     (snapRes.data ?? []) as CompetitorSnapshot[],
-    (shotRes.data ?? []) as CompetitorShot[],
+    ((shotRes.data ?? []) as CompetitorShot[]).map(withShotQuality),
     true,
     (descRes.data ?? []) as CompetitorDescription[],
     (liveRes.data ?? []) as BoardLiveSession[],
@@ -185,7 +186,7 @@ export async function getShotsInRange(
     .gte('shot_on', q.from).lt('shot_on', q.before)
     .order('id', { ascending: true }).range(from, to))
   if (res.error) return err('db_error', res.error.message)
-  return ok((res.data ?? []) as CompetitorShot[])
+  return ok(((res.data ?? []) as CompetitorShot[]).map(withShotQuality))
 }
 
 /**
@@ -473,7 +474,8 @@ export async function addShot(
     })
     .select('*').single()
   if (error) return err('db_error', error.message)
-  return ok(data as CompetitorShot)
+  // select('*') 读回的行在迁移前没有 quality 两列：与别的读取路径一样在边界补成 null
+  return ok(withShotQuality(data as CompetitorShot))
 }
 
 export async function updateShot(

@@ -127,6 +127,17 @@ function shotMoment(s: Pick<CompetitorShot, 'captured_at' | 'created_at'>): numb
 }
 
 /**
+ * 截图的时间正序比较器：sort_order → 截图时刻（数值）→ id。相册的日组与截图库灯箱共用这一个，
+ * 灯箱「左 = 更早、末张 = 封面」的约定才在两处一致。
+ */
+export function compareShotsChronological(
+  a: Pick<CompetitorShot, 'sort_order' | 'captured_at' | 'created_at' | 'id'>,
+  b: Pick<CompetitorShot, 'sort_order' | 'captured_at' | 'created_at' | 'id'>,
+): number {
+  return (a.sort_order - b.sort_order) || (shotMoment(a) - shotMoment(b)) || a.id.localeCompare(b.id)
+}
+
+/**
  * 按日期归组；shot_on 为空归入 UNDATED_KEY。
  * 组内按时间正序：sort_order → 截图时刻 → id 兜底。末张是当天最新的一张，即封面（见 coverOf）。
  * 时刻按数值比而不是字符串：时间戳写法不统一（Z / +00:00 混用、小数秒位数不定），字符串比较会排错。
@@ -141,7 +152,7 @@ export function groupShotsByDate(shots: CompetitorShot[]): Map<string, Competito
     map.set(key, arr)
   }
   for (const arr of Array.from(map.values())) {
-    arr.sort((a, b) => (a.sort_order - b.sort_order) || (shotMoment(a) - shotMoment(b)) || a.id.localeCompare(b.id))
+    arr.sort(compareShotsChronological)
   }
   return map
 }

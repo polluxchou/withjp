@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
+import { CLIP_FACTORY_SRC, PROBE_FACTORY_SRC, PROBE_VERSION, QUALITY_FACTORY_SRC, QUALITY_HIDE_CSS, QUALITY_POPOVER_SELECTOR, QUALITY_READ_HARD_MS, QUALITY_READ_MAX_MS, QUALITY_WAIT, type Rect, clipRect, clipSource, defaultProbeConfig, probeSource } from './liveProbe.ts'
+import { parseQualityTier } from './quality.ts'
+import { FakeEl as QualityFakeEl, FakeEvent, type QualityPage, type QualityPageOpts, makeQualityPage } from './qualityFakeDom.ts'
 
 // ---- 假 DOM ----------------------------------------------------------------
 // Node 没有 MutationObserver / document，工厂只碰传进来的 win/doc，所以这里手搓够用的替身。
@@ -939,4 +941,605 @@ test('reattach 成功后必须回写 __lw.attached', () => {
 
   lw.tick()
   assert.equal(lw.drain()[0].observerAlive, true)
+})
+
+// ---- QUALITY_FACTORY_SRC：播放器画质菜单读取 ------------------------------------
+
+type QualityResult = { tier: string; auto: boolean } | null
+type QualityRead = { quality: QualityResult; panelStuck: boolean }
+const rawQualityFactory = new Function(`return (${QUALITY_FACTORY_SRC})`)() as (win: unknown, doc: unknown) => () => Promise<QualityRead>
+/** 只看 quality 的便捷包装（大多数用例不关心 panelStuck）；要看完整返回值用 rawQualityFactory */
+const qualityFactory = (win: unknown, doc: unknown) => {
+  const read = rawQualityFactory(win, doc)
+  return async (): Promise<QualityResult> => (await read()).quality
+}
+
+async function readQuality(opts: QualityPageOpts = {}): Promise<{ page: QualityPage; result: QualityResult }> {
+  const page = makeQualityPage(opts)
+  const result = await qualityFactory(page.win, page.doc)()
+  return { page, result }
+}
+
+const FORBIDDEN = ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'focus', 'focusin', 'focusout', 'blur', 'keydown']
+
+/** 不论读到什么，读完必须干净：样式撤掉、面板收起、没点没聚焦、读取时长在上界内。 */
+function assertClean(page: QualityPage, activeBefore: unknown) {
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0, '样式必须撤掉')
+  assert.equal(page.body.querySelectorAll('[role="dialog"]').length, 0, '返回前面板与子菜单必须已关闭（popup 随后要截图）')
+  assert.equal(page.doc.activeElement, activeBefore, 'document.activeElement 不能变')
+  const bad = page.env.log.filter((e) => FORBIDDEN.includes(e.type))
+  assert.deepEqual(bad, [], '只许悬停/离开事件，不许点击或聚焦')
+  assert.ok(page.clock.now <= QUALITY_READ_MAX_MS, `读取总时长 ${page.clock.now}ms 超过上界 ${QUALITY_READ_MAX_MS}ms`)
+}
+
+test('QUALITY_FACTORY_SRC 是可解析的 JS，字符串内零 import', () => {
+  assert.doesNotThrow(() => new Function(`return (${QUALITY_FACTORY_SRC})`))
+  assert.doesNotMatch(QUALITY_FACTORY_SRC, /\bimport\b/)
+})
+
+test('QUALITY_READ_MAX_MS 是四段等待之和（含重试离开），且在几秒之内', () => {
+  assert.equal(QUALITY_READ_MAX_MS, QUALITY_WAIT.panelMs + QUALITY_WAIT.submenuMs + QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs)
+  assert.ok(QUALITY_READ_MAX_MS <= 4000, '读不到时不能卡住 popup 超过几秒')
+})
+
+for (const [shown, tier] of [['360p', '360p'], ['1080p60', '1080p60'], ['720p60', '720p60'], ['Original', 'original'], [' 540P ', '540p']] as const) {
+  test(`手选 ${shown.trim()}：第一层读到 → { tier: '${tier}', auto: false }，不进子菜单`, async () => {
+    const page = makeQualityPage({ value: shown })
+    const before = page.doc.activeElement
+    const result = await qualityFactory(page.win, page.doc)()
+    assert.deepEqual(result, { tier, auto: false })
+    assertClean(page, before)
+    assert.equal(page.state.submenuOpen, false, '手选档位第一层就读到了，不必悬停 Quality 行')
+    assert.ok(!page.env.log.some((e) => e.target === 'dialog' && e.type.startsWith('mouse')), '没往 Quality 行内层分发过悬停')
+  })
+}
+
+test('Auto(720p)：悬停内层 [aria-haspopup]，读子菜单勾选项 → { tier: 720p, auto: true }', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  const before = page.doc.activeElement
+  const result = await qualityFactory(page.win, page.doc)()
+  assert.deepEqual(result, { tier: '720p', auto: true })
+  assertClean(page, before)
+  // 悬停是发给内层元素的，不是整行
+  const inner = page.env.log.filter((e) => e.target === 'dialog' || e.target === 'menuitem')
+  assert.deepEqual(inner, [], '内层元素没有 data-e2e/role，label 退回 tag：应当是 div，不是 menuitem')
+  assert.ok(page.env.log.some((e) => e.target === 'div' && e.type === 'mouseover'), '内层 [aria-haspopup] 收到了 mouseover')
+})
+
+test('Auto：1080p60、全角括号、本地化的「自动」都认', async () => {
+  assert.deepEqual((await readQuality({ value: 'Auto', checked: 'Auto(1080p60)' })).result, { tier: '1080p60', auto: true })
+  assert.deepEqual((await readQuality({ value: 'Auto', checked: 'Auto（540p）' })).result, { tier: '540p', auto: true })
+  assert.deepEqual((await readQuality({ value: '自动', checked: '自动(720p)', label: '画质' })).result, { tier: '720p', auto: true })
+  assert.deepEqual((await readQuality({ value: 'auto', checked: 'AUTO ( 360P )' })).result, { tier: '360p', auto: true })
+})
+
+test('Orientation 行先于 Quality 行且值也是 Auto：认 Quality 行（按标签），读到 360p / false', async () => {
+  const page = makeQualityPage({ value: '360p', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assertClean(page, before)
+  assert.equal(page.state.submenuOpen, false, 'Quality 行第一层就是 360p，不该去悬停 Orientation')
+})
+
+test('Orientation 与 Quality 都显示 Auto：悬停的是 Quality 行，子菜单 Auto(720p) → 720p / auto', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: true })
+  assertClean(page, before)
+})
+
+test('标签不在多语言表里、整个面板只有一行值是档位格式 → 兜底接受', async () => {
+  const page = makeQualityPage({ value: '540p', label: 'Kalite' })
+  const before = page.doc.activeElement
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '540p', auto: false })
+  assertClean(page, before)
+})
+
+test('标签对不上且有两行值都是档位/Auto 格式 → null，不猜（读完照样收干净）', async () => {
+  const page = makeQualityPage({ value: '360p', label: 'Kalite', orientationValue: 'Auto' })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assertClean(page, before)
+})
+
+test('第一层直接写 Auto(360p)：不进子菜单，直接 { 360p, auto: true }（含全角括号、本地化 auto）', async () => {
+  for (const [value, label, tier] of [['Auto(360p)', 'Quality', '360p'], ['Auto（540p）', 'Quality', '540p'], ['自动(720p)', '画质', '720p'], ['AUTO ( 1080P60 )', 'Quality', '1080p60']] as const) {
+    const page = makeQualityPage({ value, label, noSubmenu: true })
+    const before = page.doc.activeElement
+    assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier, auto: true }, value)
+    assertClean(page, before)
+    assert.equal(page.state.submenuOpen, false, '第一层已经读到，不必悬停 Quality 行')
+  }
+})
+
+test('第一层 Auto(abc)（括号里不是档位）仍走子菜单：子菜单给出 Auto(720p) 就读到 720p', async () => {
+  assert.deepEqual((await readQuality({ value: 'Auto(abc)', checked: 'Auto(720p)' })).result, { tier: '720p', auto: true })
+})
+
+test('Auto 但括号里没档位 → null（不猜）', async () => {
+  for (const checked of ['Auto', 'Auto()', 'Auto(abc)', 'Auto(4k)']) {
+    const page = makeQualityPage({ value: 'Auto', checked })
+    const before = page.doc.activeElement
+    assert.equal(await qualityFactory(page.win, page.doc)(), null, checked)
+    assertClean(page, before)
+  }
+})
+
+test('Auto 但子菜单始终不出现 → null，等待不超过上界', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', noSubmenu: true })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assertClean(page, before)
+  assert.ok(page.clock.now >= QUALITY_WAIT.submenuMs, '确实等满了子菜单的预算')
+})
+
+test('第一层值既不是档位也不是 Auto → null', async () => {
+  for (const value of ['4K', 'High', '1080', 'p60']) assert.equal((await readQuality({ value, label: 'Quality' })).result, null, value)
+})
+
+test('标签多语言：画质 / 畫質 / 画質 / 清晰度 都认；值是档位时标签不影响', async () => {
+  for (const label of ['画质', '畫質', '画質', '清晰度', 'Quality']) {
+    assert.deepEqual((await readQuality({ value: '720p', label })).result, { tier: '720p', auto: false }, label)
+  }
+})
+
+test('面板始终不出现 → null，等满面板预算就放弃，且收尾照常', async () => {
+  const page = makeQualityPage({ noPanel: true })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assertClean(page, before)
+  assert.ok(page.state.hoverCount > 0, '确实悬停过')
+  assert.ok(page.env.log.some((e) => e.type === 'mouseleave'), '离开事件照发')
+})
+
+test('找不到齿轮 → null，什么都不碰（连样式都不注入、不发事件）', async () => {
+  const page = makeQualityPage({ noGear: true })
+  let created = 0
+  const realCreate = page.doc.createElement
+  page.doc.createElement = (t: string) => { created++; return realCreate(t) }
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.equal(created, 0)
+  assert.deepEqual(page.env.log, [])
+  assert.equal(page.clock.now, 0)
+})
+
+test('读取过程抛错 → null，样式照样撤掉、离开事件照发', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  const realAll = page.doc.querySelectorAll
+  // 悬停之后查 Quality 行时炸
+  page.doc.querySelectorAll = (s: string) => {
+    if (s === '[role="menuitem"]') throw new Error('boom')
+    return realAll(s)
+  }
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0)
+  assert.ok(page.env.log.some((e) => e.type === 'mouseleave'), '抛错路径上也要分发离开事件')
+  assert.equal(page.doc.activeElement, before)
+})
+
+test('事件序列：悬停 5 个、离开 4 个，冒泡/不冒泡与原生一致，发给齿轮与 player-settings 祖先，不带 view', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  await qualityFactory(page.win, page.doc)()
+  const byTarget = (t: string) => page.env.log.filter((e) => e.target === t).map((e) => e.type)
+  const hover = ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']
+  const leave = ['pointerout', 'pointerleave', 'mouseout', 'mouseleave']
+  assert.deepEqual(byTarget('control-setting'), [...hover, ...leave])
+  assert.deepEqual(byTarget('player-settings'), [...hover, ...leave])
+  const bubbles: Record<string, boolean> = { pointerover: true, pointerenter: false, mouseover: true, mouseenter: false, mousemove: true, pointerout: true, pointerleave: false, mouseout: true, mouseleave: false }
+  for (const e of page.env.log) {
+    assert.equal(e.init.bubbles, bubbles[e.type], e.type)
+    assert.equal(e.init.composed, true, e.type)
+    assert.ok(!('view' in e.init), '不传 view：两个世界包的是同一个 window，但隔离世界那层包装塞进事件会怎样没验证过，省掉最稳')
+  }
+})
+
+test('事件形状与真实直播间核对时一致：不带 pointerType / button / 坐标（悬停与离开都一样）', async () => {
+  for (const opts of [{ value: '360p' }, { value: 'Auto', checked: 'Auto(720p)' }, { value: '720p', stickyLeaves: 1 }] as QualityPageOpts[]) {
+    const page = makeQualityPage(opts)
+    await qualityFactory(page.win, page.doc)()
+    assert.ok(page.env.log.length > 0)
+    for (const e of page.env.log) {
+      assert.deepEqual(Object.keys(e.init).sort(), ['bubbles', 'cancelable', 'composed'], `${e.type} → ${e.target}`)
+    }
+  }
+})
+
+test('重试离开时往 body 发的指针移动：pointermove + mousemove，冒泡，不带坐标（默认落在左上角 (0,0)）', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: 1 })
+  await qualityFactory(page.win, page.doc)()
+  const moves = page.env.log.filter((e) => e.target === 'body')
+  assert.deepEqual(moves.map((e) => e.type), ['pointermove', 'mousemove'])
+  for (const e of moves) {
+    assert.equal(e.init.bubbles, true)
+    assert.ok(!('clientX' in e.init) && !('clientY' in e.init))
+  }
+})
+
+test('某一种事件构造器抛错（比如没有 PointerEvent）：同一目标的其它事件照发，照样读到', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  ;(page.win as Record<string, unknown>).PointerEvent = class { constructor() { throw new Error('no pointer events') } }
+  const before = page.doc.activeElement
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.ok(page.env.log.some((e) => e.target === 'control-setting' && e.type === 'mouseover'))
+  assert.ok(page.env.log.some((e) => e.target === 'player-settings' && e.type === 'mouseleave'))
+  assertClean(page, before)
+})
+
+test('页面上有两个齿轮（PK / 连麦布局）：选主 video 所在播放器里的那个，另一个不碰', async () => {
+  const page = makeQualityPage({ value: '360p', secondGear: true })
+  let otherHits = 0
+  page.otherGear.on(['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove', 'pointerout', 'pointerleave', 'mouseout', 'mouseleave'], () => { otherHits++ })
+  const before = page.doc.activeElement
+  assert.equal(page.doc.querySelector('[data-e2e="control-setting"]'), page.otherGear, '前置：DOM 顺序第一个是另一个齿轮')
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.equal(otherHits, 0, '另一个齿轮一个事件都没收到')
+  assertClean(page, before)
+  // 没有 video 可比：退回第一个
+  const p2 = makeQualityPage({ value: '360p', secondGear: true })
+  p2.videoEl.remove()
+  assert.deepEqual(await rawQualityFactory(p2.win, p2.doc)(), { quality: null, panelStuck: false })
+})
+
+test('页面 CSP 拦了内联样式（style.sheet 为 null）：不悬停、不发任何事件，quality 为 null，样式节点也撤掉', async () => {
+  const page = makeQualityPage({ value: '360p', cspBlocksStyle: true })
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: false })
+  assert.deepEqual(page.env.log, [], '一个事件都不发：面板没法藏就不能让它弹出来')
+  assert.equal(page.state.hoverCount, 0)
+  assert.equal(page.styles().length, 0)
+  assert.equal(page.clock.now, 0)
+})
+
+test('读取期间面板一直在透明样式之下（样式先于面板注入、晚于面板撤掉）', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  await qualityFactory(page.win, page.doc)()
+  assert.equal(page.state.visibleWithoutStyle, false, '面板或子菜单出现时样式必须已经在')
+  assert.match(QUALITY_HIDE_CSS, /opacity:0!important/)
+  assert.match(QUALITY_HIDE_CSS, /pointer-events:none!important/)
+  assert.match(QUALITY_HIDE_CSS, /transition:none!important/)
+  assert.match(QUALITY_HIDE_CSS, /animation:none!important/)
+})
+
+test('面板关得慢（1.4s）也等它关了再返回', async () => {
+  const slow = makeQualityPage({ value: '720p', closeDelay: 1400 })
+  assert.deepEqual(await rawQualityFactory(slow.win, slow.doc)(), { quality: { tier: '720p', auto: false }, panelStuck: false })
+  assert.equal(slow.body.querySelectorAll('[role="dialog"]').length, 0, '1.4s 内会关，等到了才返回')
+  assert.ok(slow.clock.now <= QUALITY_READ_MAX_MS)
+  assert.equal(slow.styles().length, 0)
+})
+
+// ---- 面板卡住：重试离开、样式留着、页内轮询稍后撤 ----------------------------------
+
+test('第一轮离开没关掉、重试那一轮关了 → 正常结果，样式立刻撤掉', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: 1 })
+  const before = page.doc.activeElement
+  const r = await rawQualityFactory(page.win, page.doc)()
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: false })
+  assert.equal(page.state.leaveRounds, 2, '重试发了第二轮离开')
+  assertClean(page, before)
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, '第一轮等满了 leaveMs 才重试')
+  // 重试那一轮：离开事件也发给 Quality 行本身，外加一次页面上的指针移动（不点击）
+  assert.ok(page.env.log.some((e) => e.target === 'menuitem' && e.type === 'mouseleave'), 'Quality 行收到离开')
+  const moves = page.env.log.filter((e) => e.target === 'body')
+  assert.deepEqual(moves.map((e) => e.type), ['pointermove', 'mousemove'])
+  for (const e of moves) assert.equal(e.init.bubbles, true)
+  assert.equal(page.clock.liveIntervals(), 0, '没留下轮询')
+  await assertNeverExposed(page)
+})
+
+test('面板一直关不掉：读到的档位照样返回、panelStuck，返回时样式仍在（面板透明），弹层关了轮询立刻撤样式', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 7000 })
+  const before = page.doc.activeElement
+  const r = await rawQualityFactory(page.win, page.doc)()
+  const returnedAt = page.clock.now
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: true })
+  assert.ok(returnedAt <= QUALITY_READ_MAX_MS, `${returnedAt}ms`)
+  assert.equal(page.state.panelOpen, true, '前置：面板还开着')
+  assert.equal(page.styles().length, 1, '样式留着，面板仍是透明的')
+  assert.equal(page.state.styleRemovedWhileOpen, false)
+  assert.equal(page.doc.activeElement, before)
+  assert.equal(page.clock.liveIntervals(), 1, '页内只留一个清理轮询')
+  await page.clock.idle()
+  assert.equal(page.state.panelOpen, false)
+  assert.equal(page.styles().length, 0, '面板关了，样式随之撤掉')
+  assert.ok(page.state.styleRemovedAt! >= 7000 && page.state.styleRemovedAt! <= 7000 + QUALITY_WAIT.cleanupPollMs, `${page.state.styleRemovedAt}ms`)
+  assert.equal(page.state.styleRemovedWhileOpen, false, '样式没在面板开着时撤')
+  assert.equal(page.clock.liveIntervals(), 0, '轮询停了')
+  const bad = page.env.log.filter((e) => FORBIDDEN.includes(e.type))
+  assert.deepEqual(bad, [])
+})
+
+test('面板永远关不掉：样式最多留 cleanupMaxMs，到点无论如何撤掉，轮询自行停止', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)', stickyLeaves: Infinity })
+  const r = await rawQualityFactory(page.win, page.doc)()
+  const returnedAt = page.clock.now
+  assert.deepEqual(r, { quality: { tier: '720p', auto: true }, panelStuck: true })
+  assert.equal(page.styles().length, 1)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '到硬上限撤掉')
+  const held = page.state.styleRemovedAt! - returnedAt
+  assert.ok(held >= QUALITY_WAIT.cleanupMaxMs && held <= QUALITY_WAIT.cleanupMaxMs + QUALITY_WAIT.cleanupPollMs, `样式留了 ${held}ms`)
+  assert.equal(page.clock.liveIntervals(), 0)
+})
+
+test('两次读取重叠（第一次卡住后清理轮询还在跑、或两次同时发起）：各撤各的样式，最终都撤掉，不留轮询', async () => {
+  // 先后：第一次卡住返回，轮询在跑时第二次开始
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 9000 })
+  const read = rawQualityFactory(page.win, page.doc)
+  const a = await read()
+  assert.deepEqual(a, { quality: { tier: '720p', auto: false }, panelStuck: true })
+  const b = await rawQualityFactory(page.win, page.doc)()
+  assert.equal(b.panelStuck, true)
+  assert.equal(page.styles().length, 2, '两次各留一份')
+  assert.equal(page.clock.liveIntervals(), 2)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0)
+  assert.equal(page.clock.liveIntervals(), 0)
+  assert.equal(page.state.styleRemovedWhileOpen, false, '一次读取的轮询撤样式时另一份还在，面板没露出来')
+
+  // 同时：同一个工厂返回的函数并发调两次，状态互不串
+  const p2 = makeQualityPage({ value: 'Auto', checked: 'Auto(540p)' })
+  const read2 = rawQualityFactory(p2.win, p2.doc)
+  const [x, y] = await Promise.all([read2(), read2()])
+  assert.deepEqual(x, { quality: { tier: '540p', auto: true }, panelStuck: false })
+  assert.deepEqual(y, { quality: { tier: '540p', auto: true }, panelStuck: false })
+  await assertNeverExposed(p2)
+  assert.equal(p2.clock.liveIntervals(), 0)
+})
+
+// ---- 真实截止：计时器迟到时也按真实经过的时间收手 --------------------------------
+
+test('悬停阶段被迟到的计时器拖过了 4s：离开阶段仍有自己的 leaveMs，面板正常收起就不算卡住', async () => {
+  // 每个计时器迟到 90 倍：第一次 50ms 轮询要 4.5s 才回来，面板在那时才被看到
+  const page = makeQualityPage({ value: '720p', lateness: 90, panelDelay: 1, closeDelay: 1 })
+  const r = await rawQualityFactory(page.win, page.doc)()
+  assert.deepEqual(r, { quality: { tier: '720p', auto: false }, panelStuck: false })
+  assert.equal(page.styles().length, 0, '正常收起，样式立刻撤掉')
+  assert.equal(page.state.leaveRounds, 1, '一轮离开就够，不必重试')
+  await assertNeverExposed(page)
+})
+
+test('QUALITY_READ_HARD_MS：正常上界再加一段 leaveMs 的离开保底，且弹窗 8s 时限之内', () => {
+  assert.equal(QUALITY_READ_HARD_MS, QUALITY_READ_MAX_MS + QUALITY_WAIT.leaveMs)
+  assert.ok(QUALITY_READ_HARD_MS < 8000)
+})
+
+test('计时器全都迟到 5 倍（卡顿页面 / 后台标签页）：读取仍在总截止前后结束，并收尾干净', async () => {
+  const slack = QUALITY_WAIT.pollMs * 5
+  for (const opts of [
+    { noPanel: true },
+    { value: 'Auto', checked: 'Auto(720p)', noSubmenu: true },
+    { value: '720p' },
+    { value: '720p', stickyLeaves: Infinity, autoCloseAt: 8000 },
+  ] as QualityPageOpts[]) {
+    const page = makeQualityPage({ ...opts, lateness: 5 })
+    const r = await rawQualityFactory(page.win, page.doc)()
+    assert.ok(page.clock.now <= QUALITY_READ_MAX_MS + slack, `${JSON.stringify(opts)}：读取用了 ${page.clock.now}ms`)
+    if (opts.stickyLeaves) {
+      assert.equal(r.panelStuck, true)
+      assert.equal(page.styles().length, 1, '卡住：样式留着')
+    } else {
+      assert.equal(r.panelStuck, false, JSON.stringify(opts))
+      assert.equal(page.styles().length, 0, '样式撤掉')
+    }
+    await assertNeverExposed(page)
+    assert.equal(page.clock.liveIntervals(), 0)
+  }
+})
+
+
+/** 读完（含页面里还挂着的计时器跑完）之后：弹层从来没有在没有样式的情况下露出来过，也没有留下。 */
+async function assertNeverExposed(page: QualityPage) {
+  await page.clock.idle()
+  assert.equal(page.state.visibleWithoutStyle, false, '弹层出现时样式必须在')
+  assert.equal(page.state.styleRemovedWhileOpen, false, '样式不能在弹层还开着时撤掉')
+  assert.equal(page.body.querySelectorAll('[role="dialog"]').length, 0, '不能留下弹层')
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0, '样式最终要撤掉')
+}
+
+test('面板弹出来了但 Quality 行认不出（值 4K、标签 Foo）→ null，样式留到弹层关掉才撤', async () => {
+  const page = makeQualityPage({ value: '4K', label: 'Foo' })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.equal(page.state.panelOpen, false, '返回时弹层已经关了')
+  assertClean(page, before)
+  await assertNeverExposed(page)
+})
+
+test('面板弹得比 panelMs 还晚（1200ms）：样式不提前撤，弹层从没露出来过', async () => {
+  const page = makeQualityPage({ value: '360p', panelDelay: 1200 })
+  const before = page.doc.activeElement
+  assert.equal(await qualityFactory(page.win, page.doc)(), null, '迟到的面板读不到，但不能因此露馅')
+  assert.ok(page.env.log.some((e) => e.type === 'mouseleave'))
+  assertClean(page, before)
+  await assertNeverExposed(page)
+})
+
+test('Quality 行值为空：同样等弹层关掉才撤样式', async () => {
+  for (const opts of [{ value: ' ', label: 'Quality' }, { value: '', label: '' }]) {
+    const page = makeQualityPage(opts)
+    assert.equal(await qualityFactory(page.win, page.doc)(), null)
+    await assertNeverExposed(page)
+  }
+})
+
+test('隐藏样式的选择器命中设置面板与子菜单，且与弹层选择器同源', async () => {
+  assert.ok(QUALITY_HIDE_CSS.startsWith(QUALITY_POPOVER_SELECTOR + '{'))
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  const realAll = page.doc.querySelectorAll
+  const matched = new Set<string>()
+  page.doc.querySelectorAll = (sel: string) => {
+    // 子菜单已经出现的这一刻：两个弹层都在，逐个核对选择器
+    if (sel === '[role="menuitemradio"]' && page.radiosBox && page.dialog) {
+      for (const [name, d] of [['panel', page.dialog], ['submenu', page.radiosBox]] as const) {
+        assert.ok(d.matches(QUALITY_POPOVER_SELECTOR), `${name} 应被隐藏样式命中`)
+        matched.add(name)
+      }
+    }
+    return realAll(sel)
+  }
+  await qualityFactory(page.win, page.doc)()
+  assert.deepEqual([...matched].sort(), ['panel', 'submenu'])
+})
+
+test('内联档位解析与 parseQualityTier 同一规则（对拍）', async () => {
+  const inputs = ['original', 'Original ', '720p', '720P60', '1080p60', '360p', '4k', '1080', 'p60', '720p 60', '0p', '12345p', '99p', '720p6', '720pp', 'highest', 'original1', '']
+  for (const raw of inputs) {
+    const want = parseQualityTier(raw)
+    const { result } = await readQuality({ value: raw })
+    assert.deepEqual(result, want ? { tier: want, auto: false } : null, JSON.stringify(raw))
+  }
+})
+
+test('Automatic / autoplay 不是 Auto：不进子菜单、读不到；Auto 与「自动」照旧', async () => {
+  for (const value of ['Automatic', 'autoplay']) {
+    const page = makeQualityPage({ value, checked: 'Auto(720p)', label: 'Quality' })
+    assert.equal(await qualityFactory(page.win, page.doc)(), null, value)
+    assert.equal(page.state.submenuOpen, false)
+  }
+  assert.deepEqual((await readQuality({ value: 'Auto', checked: 'Auto(720p)' })).result, { tier: '720p', auto: true })
+  assert.deepEqual((await readQuality({ value: '自动', checked: '自动(720p)' })).result, { tier: '720p', auto: true })
+})
+
+test('勾选项文字优先取 span.flex.justify-between（元素上别的文字不参与解析）', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(720p)' })
+  const realAll = page.doc.querySelectorAll
+  page.doc.querySelectorAll = (sel: string) => {
+    const rs = realAll(sel)
+    if (sel === '[role="menuitemradio"]') for (const r of rs) if (r.getAttribute('aria-checked') === 'true') r.text = 'selected '
+    return rs
+  }
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '720p', auto: true })
+})
+
+test('aria-haspopup 落在 Quality 行本身（行内没有内层 [aria-haspopup]）：悬停那一行，Auto 子菜单照样解析成 Auto(360p)', async () => {
+  const page = makeQualityPage({ value: 'Auto', checked: 'Auto(360p)', rowHasPopup: true })
+  const before = page.doc.activeElement
+  const result = await qualityFactory(page.win, page.doc)()
+  assert.deepEqual(result, { tier: '360p', auto: true })
+  assertClean(page, before)
+  assert.ok(page.env.log.some((e) => e.target === 'menuitem' && e.type === 'mouseover'), '悬停事件发给了带 aria-haspopup 的行本身')
+  await assertNeverExposed(page)
+})
+
+// ---- 弹层关闭等待：读取之前就有的无关弹层不计入 ----------------------------------
+
+/** 一个与画质无关、读取前后一直开着的弹层（类名含 tux-popover，会被同一个选择器命中）。 */
+function addPersistentPopover(page: QualityPage, withRadio = false): QualityFakeEl {
+  const pop = new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-unrelated' })
+  if (withRadio) pop.add(new QualityFakeEl(page.env, 'div', { role: 'menuitemradio', 'aria-checked': 'false' }, 'something else'))
+  page.body.add(pop)
+  return pop
+}
+
+test('读取前就有一个无关的常驻弹层：不必等满 leaveMs，照常返回读到的值', async () => {
+  for (const opts of [{ value: '360p' }, { value: 'Auto', checked: 'Auto(720p)' }]) {
+    const page = makeQualityPage(opts)
+    const pop = addPersistentPopover(page)
+    const before = page.doc.activeElement
+    const result = await qualityFactory(page.win, page.doc)()
+    assert.deepEqual(result, opts.value === '360p' ? { tier: '360p', auto: false } : { tier: '720p', auto: true })
+    assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `读取 ${page.clock.now}ms：不该被常驻弹层拖到 leaveMs`)
+    assert.equal(page.state.panelOpen, false, '我们自己打开的面板返回时已经关了')
+    assert.equal(pop.parent, page.body, '无关的弹层没被动过（不移除、不改属性）')
+    assert.deepEqual(pop.attrs, { role: 'dialog', class: 'tux-popover-unrelated' })
+    assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0, '样式撤掉')
+    assert.equal(page.doc.activeElement, before)
+  }
+})
+
+test('页面上原本就有一个勾选的 menuitemradio（如语言菜单）+ Auto → 仍读到 Auto(360p)，而且很快（不被它误认、不等满关闭）', async () => {
+  for (const where of ['popover', 'inline'] as const) {
+    const page = makeQualityPage({ value: 'Auto', checked: 'Auto(360p)' })
+    const lang = new QualityFakeEl(page.env, 'div', { role: 'menuitemradio', 'aria-checked': 'true' }).add(new QualityFakeEl(page.env, 'span', { class: 'flex justify-between' }, 'English'))
+    if (where === 'popover') page.body.add(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-lang' }).add(lang))
+    else page.body.add(new QualityFakeEl(page.env, 'div', { role: 'menu' }).add(lang))
+    const before = page.doc.activeElement
+    const r = await rawQualityFactory(page.win, page.doc)()
+    assert.deepEqual(r, { quality: { tier: '360p', auto: true }, panelStuck: false }, where)
+    assert.ok(page.clock.now < 1000, `${where}：读取 ${page.clock.now}ms，不该被原有勾选项拖慢`)
+    assert.equal(page.state.panelOpen, false)
+    assert.equal(page.styles().length, 0)
+    assert.equal(page.doc.activeElement, before)
+  }
+})
+
+test('原本就开着的别的弹层里有一行长得像 Quality 的 menuitem（不在 .setting-menu 里）：不认它，读我们打开的面板', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  const decoy = new QualityFakeEl(page.env, 'div', { role: 'menuitem' }).add(
+    new QualityFakeEl(page.env, 'div', { class: 'text-inherit' }, 'Quality'),
+    new QualityFakeEl(page.env, 'div', { class: 'text-UIText3' }, '1080p'),
+  )
+  page.body.children.unshift(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-other' }).add(decoy))
+  page.body.children[0]!.parent = page.body
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: false })
+  assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+})
+
+test('.setting-menu 里的 Quality 行不在弹层（[role=dialog][class*=tux-popover]）里：不认（隐藏样式藏不住它、关闭等待也不等它）', async () => {
+  const page = makeQualityPage({ noPanel: true })
+  const row = new QualityFakeEl(page.env, 'div', { role: 'menuitem' }).add(
+    new QualityFakeEl(page.env, 'div', { class: 'text-inherit' }, 'Quality'),
+    new QualityFakeEl(page.env, 'div', { class: 'text-UIText3' }, '720p'),
+  )
+  page.body.add(new QualityFakeEl(page.env, 'div', { class: 'setting-menu' }).add(row))
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: null, panelStuck: false })
+  assert.equal(page.styles().length, 0)
+})
+
+test('常驻弹层里带 menuitemradio 也一样不计入（radios 同样只看新增的）', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  addPersistentPopover(page, true)
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.ok(page.clock.now < QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+})
+
+test('常驻弹层读不到画质时也不拖：面板始终不出现 → 只等面板预算与 settle，不再叠加 leaveMs', async () => {
+  const page = makeQualityPage({ noPanel: true })
+  addPersistentPopover(page)
+  assert.equal(await qualityFactory(page.win, page.doc)(), null)
+  assert.ok(page.clock.now <= QUALITY_WAIT.panelMs + QUALITY_WAIT.settleMs + QUALITY_WAIT.pollMs * 2, `${page.clock.now}ms`)
+})
+
+test('有常驻弹层，但我们打开的面板关不掉 → 等满两轮离开才放弃，按卡住处理（样式留着）', async () => {
+  const page = makeQualityPage({ value: '720p', stickyLeaves: Infinity, autoCloseAt: 5000 })
+  addPersistentPopover(page)
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '720p', auto: false }, panelStuck: true })
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs + QUALITY_WAIT.retryLeaveMs, `新开的弹层一直不关，必须等满两轮（实际 ${page.clock.now}ms）`)
+  assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
+  assert.equal(page.styles().length, 1)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '我们的面板关了就撤，常驻弹层不拦着')
+})
+
+test('读取期间新冒出来的无关弹层一直不走：等满两轮、按卡住处理（只认读取前就有的）', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  const real = page.doc.querySelectorAll
+  // 面板被我们悬停出来的同时，页面又弹了一个别的、一直不关的弹层
+  let added = false
+  page.doc.querySelectorAll = (s: string) => {
+    if (!added && page.state.panelOpen) {
+      added = true
+      page.body.add(new QualityFakeEl(page.env, 'div', { role: 'dialog', class: 'tux-popover-late' }))
+    }
+    return real(s)
+  }
+  assert.deepEqual(await rawQualityFactory(page.win, page.doc)(), { quality: { tier: '360p', auto: false }, panelStuck: true }, '新冒出来的弹层分不出是不是我们的，按卡住处理')
+  assert.ok(added)
+  assert.ok(page.clock.now >= QUALITY_WAIT.leaveMs, `${page.clock.now}ms`)
+  assert.ok(page.clock.now <= QUALITY_READ_MAX_MS)
+  await page.clock.idle()
+  assert.equal(page.styles().length, 0, '最迟到硬上限撤掉')
+  assert.equal(page.clock.liveIntervals(), 0)
+})
+
+test('读取之前面板就已经开着（原本就有）：它正是我们读到的那个，关闭时仍要等它关掉', async () => {
+  const page = makeQualityPage({ value: '360p' })
+  page.player.dispatchEvent(new FakeEvent('mouseover'))
+  await page.clock.idle()
+  assert.equal(page.state.panelOpen, true, '前置条件：面板已经开着')
+  assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: '360p', auto: false })
+  assert.equal(page.state.panelOpen, false, '返回时面板已关（不能因为它「原本就有」就不等）')
+  assert.equal(page.body.querySelectorAll('[role="dialog"]').length, 0)
+  assert.equal(page.head.children.filter((c) => c.tag === 'style').length, 0)
 })

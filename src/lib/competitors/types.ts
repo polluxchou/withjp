@@ -1,4 +1,5 @@
 import type { LiveSessionPack } from './liveSessionPack.ts'
+import type { QualityTier } from './quality.ts'
 
 export type CompetitorPlatform = 'tiktok'
 
@@ -65,6 +66,10 @@ export interface CompetitorShot {
   stream_started_at: string | null
   /** 截图捕获时刻（ISO）。用它而非 created_at 算时长，避免入库延迟误差。 */
   captured_at: string | null
+  /** 截图时直播画质档位；null = 未知（老图或读不出）。迁移前的行没有这个字段（undefined），同样是未知，取值走 shotQualityTier。 */
+  quality_tier?: QualityTier | null
+  /** 该档位是否来自「自动」选项；quality_tier 为 null 时恒为 null。 */
+  quality_auto?: boolean | null
   /** 上传者；自动巡检写的为 null。受限帐号只能删自己上传的（见 access-scope.ts）。 */
   created_by?: string | null
   /** 上传者的后台帐号简称（users.name，经 BOARD_SHOT_COLUMNS 关联取来）；自动巡检的为 null。 */

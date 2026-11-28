@@ -5,7 +5,8 @@ import { cropRect } from './crop.js'
 import { bumpShots, jstDay, shotsToday } from './day.js'
 import { handleFromLiveUrl } from './liveUrl.js'
 import { needsRefresh, sessionFromAuth } from './session.js'
-import { coLiveLine, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
+import { READ_TIMEOUT_MS, ReadTimeoutError, isReadTimeout, withTimeout } from './timeout.js'
+import { coLiveLine, qualityLine, readingNotice, readingState, uploadErrorMessage, uploadOutcome } from './view.js'
 
 test('handleFromLiveUrl：只认 tiktok.com/@handle/live', () => {
   assert.equal(handleFromLiveUrl('https://www.tiktok.com/@1MB.Dear/live?enter_from_merge=others_homepage'), '1mb.dear')
@@ -222,4 +223,59 @@ test('uploadOutcome：响应残缺（201/207 却没有 data、data 不是对象�
   }
   assert.equal(uploadOutcome({ status: 0, body: { data: null, error: 'network_error' } }, 'a').message, '网络不通，可以重试')
   assert.equal(uploadOutcome({ status: 404, body: { data: null, error: 'not_in_library' } }, '1mb.dear').message, '@1mb.dear 不在竞品库')
+})
+
+test('readingNotice：面板卡住时提示看一眼缩略图；其余情况（含读数缺失）不提示', () => {
+  assert.match(readingNotice({ panelStuck: true }), /设置面板没有及时收起/)
+  for (const r of [null, undefined, {}, { panelStuck: false }, { panelStuck: 'yes' }, { panelStuck: 1 }]) {
+    assert.equal(readingNotice(r), '', JSON.stringify(r))
+  }
+})
+
+test('qualityLine：读到了写档位，自动档加 Auto；读不到写「未知」', () => {
+  assert.deepEqual(qualityLine({ tier: '720p', auto: false }), { text: '清晰度 720p', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: 'original', auto: null }), { text: '清晰度 Original', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '540p', auto: true }), { text: '清晰度 540p（Auto）', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '1080p60', auto: false }), { text: '清晰度 1080p60', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: '720p60', auto: true }), { text: '清晰度 720p60（Auto）', tone: 'ok' })
+  assert.deepEqual(qualityLine({ tier: ' 720P60 ', auto: null }), { text: '清晰度 720p60', tone: 'ok' })
+  for (const tier of ['4k', 'auto', '720p 60', '0p', '12345p', '']) {
+    assert.deepEqual(qualityLine({ tier, auto: true }), { text: '清晰度 未知', tone: '' }, tier)
+  }
+  for (const q of [null, undefined, { tier: null, auto: true }, { tier: 'toString', auto: false }, { tier: 5, auto: null }]) {
+    assert.deepEqual(qualityLine(q), { text: '清晰度 未知', tone: '' })
+  }
+})
+
+test('withTimeout：按时结束就原样给结果（成功或失败），计时器清掉', async () => {
+  const cleared: unknown[] = []
+  const setT = (fn: () => void, ms: number) => setTimeout(fn, ms)
+  const clearT = (id: unknown) => { cleared.push(id); clearTimeout(id as ReturnType<typeof setTimeout>) }
+  assert.deepEqual(await withTimeout(Promise.resolve({ quality: null }), 1000, setT, clearT), { quality: null })
+  await assert.rejects(() => withTimeout(Promise.reject(new Error('no tab')), 1000, setT, clearT), /no tab/)
+  assert.equal(cleared.length, 2, '两次都清了计时器')
+})
+
+test('withTimeout：到点还没结束 → 以 timeout 失败（弹窗按读取失败处理），不等原 Promise', async () => {
+  const never = new Promise(() => {})
+  const t0 = Date.now()
+  await assert.rejects(() => withTimeout(never, 20), (e: unknown) => e instanceof ReadTimeoutError && isReadTimeout(e))
+  assert.ok(Date.now() - t0 < 1000)
+  assert.ok(READ_TIMEOUT_MS >= 6000 && READ_TIMEOUT_MS <= 10_000, '比页内总截止（约 4s）宽，又不让弹窗干等')
+})
+
+test('isReadTimeout：只认 withTimeout 到点抛的那一种；executeScript 自己抛的错不算超时', async () => {
+  let caught: unknown = null
+  try { await withTimeout(new Promise(() => {}), 10) } catch (e) { caught = e }
+  assert.equal(isReadTimeout(caught), true)
+  let other: unknown = null
+  try { await withTimeout(Promise.reject(new Error('timeout')), 1000) } catch (e) { other = e }
+  assert.equal(isReadTimeout(other), false, '消息碰巧叫 timeout 的普通错误不算')
+  for (const v of [null, undefined, 'timeout', { name: 'ReadTimeoutError' }]) assert.equal(isReadTimeout(v), false, String(v))
+})
+
+test('readingState：读取超时 → 单独一句「读取超时，请重试」；不是直播间仍优先', () => {
+  assert.deepEqual(readingState('1mb.dear', null, true), { kind: 'error', message: '读取超时，请重试' })
+  assert.deepEqual(readingState(null, null, true), { kind: 'error', message: '当前页不是直播间' })
+  assert.deepEqual(readingState('1mb.dear', null), { kind: 'error', message: '没找到直播画面' }, '没超时的读取失败照旧')
 })

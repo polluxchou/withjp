@@ -333,6 +333,7 @@ function shotRow(id: string, competitor_id: string, shot_on: string | null, sort
   return {
     id, competitor_id, image_url: `https://example.test/${id}.png`, shot_on, tag: null, caption: '',
     sort_order, created_at: '2026-08-01T00:00:00Z', viewer_count: null, stream_started_at: null, captured_at: null,
+    quality_tier: null, quality_auto: null,
   }
 }
 
