@@ -148,7 +148,7 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 | `pageReader.ts` | 扩展点击那一刻注入的一次性读取函数（复用 liveProbe，装在一次性宿主上、不留状态）；`renderReaderModule()` 生成 `extensions/live-shot/generated/page-reader.js` | `pageReader.test.ts`（含生成文件逐字一致） |
 | `quickShot.ts` | 一键上传的纯函数：Bearer 解析、handle 规范化、读数时刻窗口、日本时间 `shot_on`、人数原文限长与 int4 钳位、侧栏条目解析、读数行组装 | `quickShot.test.ts` |
 | `quickShotService.ts` | `/api/competitors/quick-shot` 业务逻辑（依赖注入，不 import next）：鉴权、不在库 404、重试幂等、207 部分成功、今日上传数（按上传时刻的日本时间自然日） | `quick-shot-api.integration.test.ts` |
-| `quality.ts` | 清晰度解析与展示：`parseQualityTier`（只认 `original` / `高度p[帧率]`，大小写与空白规范化，其余 null）、`parseShotQuality`（档位 + 是否自动，读不出一并 null）、`compareQualityTier`（original 在前，其余按高度降序、同高度带帧率的在前）、`KNOWN_QUALITY_TIERS` 与 `qualityFilterOptions`（筛选项 = 常见档位 + 已选中但不在常见列表里的 + 未知）、`qualityDisplay`（original / 未知走 i18n，其余原样显示） | `quality.test.ts` |
+| `quality.ts` | 清晰度解析与展示：`parseQualityTier`（只认 `original` / `高度p[帧率]`，大小写与空白规范化，其余 null）、`parseShotQuality`（档位 + 是否自动，读不出一并 null）、`compareQualityTier`（original 在前，其余按高度降序、同高度带帧率的在前）、`KNOWN_QUALITY_TIERS` 与 `qualityFilterOptions`（筛选项 = 常见档位 + 已选中但不在常见列表里的 + 未知）、`qualityDisplay`（original / 未知走 i18n，其余原样显示）、`qualityBadgeText`（角标的可见文字与悬停 / 读屏文字，可见文字带「清晰度：」前缀） | `quality.test.ts` |
 | `shotSearchQuery.ts` | 截图库检索的参数解析 `parseShotSearchQuery`、游标编解码 `encodeCursor` / `decodeCursor`、游标过滤串 `cursorFilter`（空值排后的三键全序）、`expandCompetitorIds`（主账号带上子账号） | `shotSearchQuery.test.ts` |
 | `shotSessions.ts` | `assignSessions`：给每张截图标 `session_key`（自报开播时刻，没有则用 `captured_at` 对导入场次），并汇总各场的开播 / 下播 / 点赞；`sessionQueryWindow`：本页要取的导入场次的时间窗口 | `shotSessions.test.ts` |
 | `shotLibraryGroups.ts` | `mergePage`：把一页页检索结果合并成按场次分组的列表（跨页同场并组、去重、汇总该场出现过的全部档位） | `shotLibraryGroups.test.ts` |
@@ -215,10 +215,10 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 - **筛选条**（`ShotFilterBar`）：主播（可搜索多选，主账号下缩进列出其子账号）、「包含关联主播」开关、起止日期、清晰度多选按钮（`original` / 1080p60 / 720p60 / 720p / 540p / 360p / 未知；网址里带了别的档位如 `quality=480p`，也会补进选项里，免得看不见也取消不掉）。
 - **筛选写进网址**：参数名与检索接口一致（`competitor` / `children` / `from` / `to` / `quality`），改动用 `history.replaceState` 写回，不留历史、不触发服务端重取，可分享、可刷新保留；手改出来的非法值就地丢掉。`from` / `to` 总是写出来（空串 = 不限），所以「清除日期」后刷新不会被补回默认值。
 - **默认最近 30 天**：首次进入网址没带日期，就把「含今天在内的最近 30 天」写进网址，写完再查（不先发一个不限日期的请求）。
-- **按场次分组**：每组一个标题块——主播名 + `@handle`，第二行是开播时刻（按该账号所在地区的时区，没有地区时按界面语言时区）、时长与点赞（仅导入场次有，下播是推断值时不显示时长）、**该场出现过的全部清晰度**（如「720p · 540p」，不取单值；有未知的图时末尾加「未知」）、张数。没归到场次的图标「未归场次」并按日期分组。场次归属规则（含 10 分钟容差）见 §10。分组顺序：先按分组所在日期倒序，同日按组内最近一张截图的时刻（`captured_at`）倒序，没有截图时刻的（含未归场次）垫在当日最后，没有日期的排在最后，`key` 兜底；这与接口按 `captured_at` 倒序的翻页同向，无限滚动只会往后追加分组，不会插到已看过的内容上方（标题行上仍显示开播时刻）；不同主播的场次可以交错。
+- **按场次分组**：每组一个标题块——主播名 + `@handle`，第二行是开播时刻（按该账号所在地区的时区，没有地区时按界面语言时区）、时长与点赞（仅导入场次有，下播是推断值时不显示时长）、张数。**标题行不显示清晰度**：清晰度是每张图自己的状态，只在每张图的角标与灯箱里显示，不做场次级汇总。没归到场次的图标「未归场次」并按日期分组。场次归属规则（含 10 分钟容差）见 §10。分组顺序：先按分组所在日期倒序，同日按组内最近一张截图的时刻（`captured_at`）倒序，没有截图时刻的（含未归场次）垫在当日最后，没有日期的排在最后，`key` 兜底；这与接口按 `captured_at` 倒序的翻页同向，无限滚动只会往后追加分组，不会插到已看过的内容上方（标题行上仍显示开播时刻）；不同主播的场次可以交错。
 - **跨页合并**：一场的截图会跨页，客户端 `mergePage` 把同一 `session_key` 的图并进已有分组，不另起标题行；同 id 只留一张。
-- **清晰度角标**（`QualityBadge`）：每张缩略图右上角一个小标签，显示档位文字（`original` 显示「原画」）；**读不到（`quality_tier` 为空）显示「未知」，不隐藏**。老截图也都是「未知」。
-- **灯箱**：点缩略图打开 `ShotLightbox`（按组传入，下载文件名与开播时区只认一个账号）。灯箱底部信息层**始终显示清晰度**，没有直播态字段的截图（如手动上传）也显示「未知」；看板相册里点开同一个灯箱，同样能看到。该页的灯箱只读（`canEdit=false`）。
+- **清晰度角标**（`QualityBadge`）：每张缩略图右上角一个小标签，**画面文字带「清晰度：」字样**（如「清晰度：720p」，`original` 显示「清晰度：原画」；英文 `Quality: 720p`、日文「画質：720p」），不写「自动」（「自动」只在悬停提示与读屏文字里）；**读不到（`quality_tier` 为空）显示「清晰度：未知」，不隐藏**。老截图也都是「清晰度：未知」。可见文字由纯函数 `qualityBadgeText` 生成。
+- **灯箱**：点缩略图打开 `ShotLightbox`（按组传入，下载文件名与开播时区只认一个账号）。灯箱底部信息层**始终显示清晰度**（同样带「清晰度：」字样，并在后面加「 · 自动」标记），没有直播态字段的截图（如手动上传）也显示「清晰度：未知」；看板相册里点开同一个灯箱，同样能看到。该页的灯箱只读（`canEdit=false`）。
 - **无限滚动**：滚到离底 600px 时自动取下一页（`IntersectionObserver`），也有「加载更多」按钮；翻页失败不自动重试，出错误块与「重试」；换筛选时在途请求整组取消。空结果有空态；首屏加载失败有重试；到底显示「已经到底了」。
 
 ## 12. 采集与「下探」工作流
