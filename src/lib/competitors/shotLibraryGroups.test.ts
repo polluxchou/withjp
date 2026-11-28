@@ -4,7 +4,6 @@ import { firstNewShotId, lightboxDateKey, mergePage, shotsForLightbox, type Shot
 import { coverOf, groupShotsByDate, UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
-import type { QualityTier } from './quality.ts'
 
 const A = 'comp-a'
 const B = 'comp-b'
@@ -82,32 +81,11 @@ test('同一 id 重复出现只保留一张', () => {
   assert.deepEqual(g[0].shots.map((s) => s.id), ['a1', 'a2'])
 })
 
-test('混有 720p 与 540p 的分组按高度降序列出档位，无未知', () => {
-  const tiers: QualityTier[] = ['540p', '720p', '540p']
-  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
-  assert.deepEqual(g[0].tiers, ['720p', '540p'])
-  assert.equal(g[0].hasUnknown, false)
-})
-
-test('档位自高到低：original 在前，同高度带帧率的在前（1080p60、720p60、720p……）', () => {
-  const tiers: QualityTier[] = ['360p', '720p', '540p', 'original', '720p60', '1080p60']
-  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
-  assert.deepEqual(g[0].tiers, ['original', '1080p60', '720p60', '720p', '540p', '360p'])
-})
-
-test('不在已知列表里的档位也并入分组并按序站位', () => {
-  const tiers: QualityTier[] = ['720p', '480p', '1440p60']
-  const g = mergePage([], page(tiers.map((t, i) => shot(`q${i}`, S1.key, { quality_tier: t })), [S1]))
-  assert.deepEqual(g[0].tiers, ['1440p60', '720p', '480p'])
-})
-
-test('有 quality_tier 为 null 的图时 hasUnknown 为真；跨页后出现的档位也并入', () => {
-  const g1 = mergePage([], page([shot('a1', S1.key)], [S1]))
-  assert.deepEqual(g1[0].tiers, [])
-  assert.equal(g1[0].hasUnknown, true)
-  const g2 = mergePage(g1, page([shot('a2', S1.key, { quality_tier: '720p' })], [S1]))
-  assert.deepEqual(g2[0].tiers, ['720p'])
-  assert.equal(g2[0].hasUnknown, true)
+test('分组不带任何场次级清晰度汇总：清晰度只属于每张图（quality_tier 留在 shots 里）', () => {
+  const g = mergePage([], page([shot('a1', S1.key, { quality_tier: '720p' }), shot('a2', S1.key)], [S1]))
+  assert.equal('tiers' in g[0], false)
+  assert.equal('hasUnknown' in g[0], false)
+  assert.deepEqual(g[0].shots.map((s) => s.quality_tier).sort(), ['720p', null])
 })
 
 test('未归场次键的图按 shot_on 归组', () => {
@@ -288,18 +266,6 @@ test('lightboxDateKey：被点的图没有日期 → UNDATED_KEY；找不到 id 
   assert.equal(lightboxDateKey([shot('u1', S1.key, { shot_on: null })], 'gone'), UNDATED_KEY)
 })
 
-test('图里没有 quality_tier 字段（迁移前的行，值是 undefined）按未知算：hasUnknown 为真，tiers 里不出现 undefined', () => {
-  const legacy = shot('l1', S1.key)
-  delete (legacy as Partial<SearchShot>).quality_tier
-  delete (legacy as Partial<SearchShot>).quality_auto
-  const g = mergePage([], page([legacy, shot('l2', S1.key, { quality_tier: '720p' })], [S1]))
-  assert.equal(g[0].hasUnknown, true)
-  assert.deepEqual(g[0].tiers, ['720p'])
-  const only = mergePage([], page([legacy], [S1]))
-  assert.deepEqual(only[0].tiers, [])
-  assert.equal(only[0].hasUnknown, true)
-})
-
 test('firstNewShotId：按页面顺序找第一张不在旧集合里的图（新图可能并进已有分组的末尾）', () => {
   const g1 = mergePage([], page([shot('s1', S1.key), shot('s2', S1.key)], [S1], 'c'))
   const prev = new Set(g1.flatMap((g) => g.shots.map((s) => s.id)))
@@ -407,7 +373,6 @@ test('同一场里既有自报开播、也有靠 captured_at 并入的图：开�
   const g = groups.find((x) => x.key === S1.key)!
   assert.equal(g.startedAt, S1.startedAt, '标题行的开播时刻来自场次信息，不看各张图的 stream_started_at')
   assert.equal(g.info?.likes, 900)
-  assert.deepEqual(g.tiers, ['1080p60', '720p'])
   assert.deepEqual(g.shots.map((s) => s.id), ['ext', 'own'])
   // 同一天里按组内最新 captured_at 倒序：未标开播那组（11:30）在前，场次组（最新 11:00）在后
   assert.deepEqual(groups.map((x) => x.key), [`${A}|undated|2026-11-20`, S1.key])

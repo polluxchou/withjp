@@ -7,6 +7,7 @@ import {
   parseQualityTier,
   parseQualityAuto,
   parseShotQuality,
+  qualityBadgeText,
   qualityDisplay,
   qualityDisplayWithAuto,
   qualityFilterOptions,
@@ -201,4 +202,55 @@ test('qualityDisplayWithAuto：auto === true 且有档位时是「档位 · 自�
   assert.equal(qualityDisplayWithAuto(undefined, true, tr), '<qualityUnknown>')
   // 与 qualityDisplay 一致的部分
   assert.equal(qualityDisplayWithAuto('1080p60', undefined, tr), qualityDisplay('1080p60', tr))
+})
+
+// 清晰度是每张图自己的属性：角标的可见文字必须带「清晰度：」字样，不能只写「未知」。
+// 用与真实文案同形的假翻译（zh / en / ja 的 shotLibQualityOf 都是「前缀 + {tier}」）验证。
+const COPY = {
+  zh: { shotLibQualityOf: '清晰度：{tier}', qualityUnknown: '未知', qualityOriginal: '原画', qualityAuto: '自动' },
+  en: { shotLibQualityOf: 'Quality: {tier}', qualityUnknown: 'Unknown', qualityOriginal: 'Original', qualityAuto: 'Auto' },
+  ja: { shotLibQualityOf: '画質：{tier}', qualityUnknown: '不明', qualityOriginal: 'オリジナル', qualityAuto: '自動' },
+} as const
+const trOf = (loc: keyof typeof COPY) => (key: keyof (typeof COPY)['zh'], values?: { tier: string }) =>
+  COPY[loc][key].replace('{tier}', values?.tier ?? '')
+
+test('qualityBadgeText：缩略图（showAuto = false）可见文字 =「清晰度：档位」，不画「自动」，悬停 / 读屏文字带「自动」', () => {
+  const zh = trOf('zh')
+  assert.deepEqual(qualityBadgeText('720p', true, false, zh), { visible: '清晰度：720p', full: '清晰度：720p · 自动' })
+  assert.deepEqual(qualityBadgeText('720p', false, false, zh), { visible: '清晰度：720p', full: '清晰度：720p' })
+  assert.deepEqual(qualityBadgeText(null, null, false, zh), { visible: '清晰度：未知', full: '清晰度：未知' })
+})
+
+test('qualityBadgeText：灯箱（showAuto = true）可见文字 =「清晰度：档位 · 自动」；未知照样显示「清晰度：未知」', () => {
+  const zh = trOf('zh')
+  assert.equal(qualityBadgeText('720p', true, true, zh).visible, '清晰度：720p · 自动')
+  assert.equal(qualityBadgeText('original', true, true, zh).visible, '清晰度：原画 · 自动')
+  assert.equal(qualityBadgeText('720p', null, true, zh).visible, '清晰度：720p')
+  assert.equal(qualityBadgeText(null, null, true, zh).visible, '清晰度：未知')
+  assert.equal(qualityBadgeText(undefined, true, true, zh).visible, '清晰度：未知', '字段缺失与 null 一样是未知；档位未知时 auto 无意义')
+})
+
+test('qualityBadgeText：en / ja 的可见文字同样带本地化的「清晰度」字样，绝不只是一个孤零零的档位词', () => {
+  assert.equal(qualityBadgeText(null, null, false, trOf('en')).visible, 'Quality: Unknown')
+  assert.equal(qualityBadgeText('720p', null, false, trOf('en')).visible, 'Quality: 720p')
+  assert.equal(qualityBadgeText(null, null, false, trOf('ja')).visible, '画質：不明')
+  assert.equal(qualityBadgeText('720p', null, false, trOf('ja')).visible, '画質：720p')
+  assert.equal(qualityBadgeText('720p', true, true, trOf('en')).visible, 'Quality: 720p · Auto')
+  for (const loc of ['zh', 'en', 'ja'] as const) {
+    for (const [tier, showAuto] of [[null, false], [null, true], ['1080p60', false], ['1080p60', true]] as const) {
+      const { visible } = qualityBadgeText(tier, true, showAuto, trOf(loc))
+      assert.notEqual(visible, tier ?? COPY[loc].qualityUnknown, `${loc} ${tier} ${showAuto}`)
+      assert.ok(visible.startsWith(COPY[loc].shotLibQualityOf.replace('{tier}', '')), `${loc}: ${visible}`)
+    }
+  }
+})
+
+test('文案：真实的 shotLibQualityOf 三语都带前缀与 {tier} 占位符（与上面的假翻译同形）', async () => {
+  const { readFileSync } = await import('node:fs')
+  for (const loc of ['zh', 'en', 'ja'] as const) {
+    const m = JSON.parse(readFileSync(new URL(`../../../messages/${loc}.json`, import.meta.url), 'utf8'))
+    assert.equal(m.competitors.shotLibQualityOf, COPY[loc].shotLibQualityOf, loc)
+    assert.equal(m.competitors.qualityUnknown, COPY[loc].qualityUnknown, loc)
+    assert.equal(m.competitors.qualityAuto, COPY[loc].qualityAuto, loc)
+  }
 })

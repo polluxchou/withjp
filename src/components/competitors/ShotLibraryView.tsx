@@ -9,7 +9,7 @@ import Button from '@/components/ui/Button'
 import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
-import { qualityDisplay, qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
+import { qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
 import { firstNewShotId, lightboxDateKey, mergePage, shotsForLightbox, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
 import { applyFilterEdit } from '@/lib/competitors/shotLibraryEdit'
 import { describeStatus } from '@/lib/competitors/shotLibraryStatus'
@@ -204,9 +204,7 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
       }
     }
     if (info?.likes != null) parts.push(t('shotLibLikes', { count: info.likes }))
-    const tiers = g.tiers.map((x) => qualityDisplay(x, t))
-    if (g.hasUnknown) tiers.push(t('qualityUnknown'))
-    if (tiers.length > 0) parts.push(t('shotLibQualityOf', { tier: tiers.join(' · ') }))
+    // 清晰度是每张图自己的属性（缩略图与灯箱里各带「清晰度：」角标），标题行不做场次级汇总。
     parts.push(t('shotLibShotCount', { count: g.shots.length }))
     return parts
   }
@@ -296,8 +294,9 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
                           {/* eslint-disable-next-line @next/next/no-img-element -- 同 ShotAlbum：外部存储的截图直出，不过图片优化 */}
                           <img src={s.image_url} alt="" className="h-full w-full object-cover" loading="lazy" />
                         </button>
-                        {/* 清晰度已写进按钮的名称（含「自动」），角标只给眼睛看，读屏不再重复念一遍。 */}
-                        <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1">
+                        {/* 清晰度已写进按钮的名称（含「自动」），角标只给眼睛看，读屏不再重复念一遍。
+                            角标带「清晰度：」字样（每张图自己的属性），窄缩略图上限宽截断，不溢出格子。 */}
+                        <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 flex max-w-[calc(100%-0.5rem)]">
                           <QualityBadge tier={tier} auto={s.quality_auto} />
                         </span>
                       </li>
