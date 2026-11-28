@@ -9,7 +9,7 @@ import Button from '@/components/ui/Button'
 import EmptyState from '@/components/ui/EmptyState'
 import ErrorState from '@/components/ui/ErrorState'
 import LoadingState from '@/components/ui/LoadingState'
-import { qualityDisplay, qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
+import { qualityDisplayWithAuto, shotQualityTier } from '@/lib/competitors/quality'
 import { firstNewShotId, lightboxDateKey, mergePage, shotsForLightbox, type ShotGroup } from '@/lib/competitors/shotLibraryGroups'
 import { applyFilterEdit } from '@/lib/competitors/shotLibraryEdit'
 import { describeStatus } from '@/lib/competitors/shotLibraryStatus'
@@ -204,9 +204,7 @@ export default function ShotLibraryView({ options }: { options: CompetitorOption
       }
     }
     if (info?.likes != null) parts.push(t('shotLibLikes', { count: info.likes }))
-    const tiers = g.tiers.map((x) => qualityDisplay(x, t))
-    if (g.hasUnknown) tiers.push(t('qualityUnknown'))
-    if (tiers.length > 0) parts.push(t('shotLibQualityOf', { tier: tiers.join(' · ') }))
+    // 清晰度是每张图自己的属性（缩略图与灯箱里各带「清晰度：」角标），标题行不做场次级汇总。
     parts.push(t('shotLibShotCount', { count: g.shots.length }))
     return parts
   }

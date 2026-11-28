@@ -68,6 +68,15 @@ test('清晰度角标：画面可见文字走 qualityBadgeText（带「清晰度
   assert.match(BADGE, /truncate/)
 })
 
+test('截图库标题行：不做场次级清晰度汇总（清晰度只在每张图的角标 / 灯箱里），其余项仍在', () => {
+  const title = VIEW.slice(VIEW.indexOf('const groupTitle'), VIEW.indexOf('const shotCount'))
+  assert.doesNotMatch(title, /shotLibQualityOf|qualityUnknown|qualityDisplay|\.tiers|hasUnknown/)
+  for (const key of ['shotLibStartedAt', 'shotLibUnassigned', 'shotLibDuration', 'shotLibLikes', 'shotLibShotCount']) {
+    assert.ok(title.includes(key), key)
+  }
+  assert.doesNotMatch(VIEW, /g\.tiers|g\.hasUnknown/)
+})
+
 test('清晰度角标：缩略图不传 showAuto，灯箱传 showAuto；灯箱的显示条件仍是 (ov.live || ov.quality)，未知也画', () => {
   assert.match(VIEW, /<QualityBadge tier=\{tier\} auto=\{s\.quality_auto\} \/>/)
   assert.match(LIGHTBOX, /\(ov\.live \|\| ov\.quality\) && \(/)

@@ -10,7 +10,6 @@
 // 若按开播时刻排，第二页带来的 B（20:00–21:00 开播）会排到 A 上面，插进用户已滚过的位置、永远看不到。
 // 按「最新一张截图时刻」排则与翻页同向：一个分组的最新一张在它首次出现时就已确定（后续页只带来更早的图），
 // 所以后到的分组只会排在已有分组之后——翻页只追加，不会插队。分组标题行上仍显示开播时刻（startedAt 不变）。
-import { compareQualityTier, shotQualityTier, type QualityTier } from './quality.ts'
 import { compareShotsChronological, UNDATED_KEY } from './shotGrid.ts'
 import type { SearchShot, ShotSearchPage } from './shotSearchService.ts'
 import type { ShotSessionInfo } from './shotSessions.ts'
@@ -23,22 +22,6 @@ export interface ShotGroup {
   /** 接口返回的场次信息；页里缺这一条时为 null。 */
   info: ShotSessionInfo | null
   shots: SearchShot[]
-  /** 出现过的档位，按 compareQualityTier 排序（original 在前，其余自高到低，如 1080p60、720p60、720p）；档位集合因直播间而异，不限于固定几档。 */
-  tiers: QualityTier[]
-  /** 有清晰度未知（quality_tier 为空）的图。 */
-  hasUnknown: boolean
-}
-
-function summarize(shots: SearchShot[]): { tiers: QualityTier[]; hasUnknown: boolean } {
-  const seen = new Set<QualityTier>()
-  let hasUnknown = false
-  for (const s of shots) {
-    // 字段缺失（迁移前的行，undefined）与 null 一样算未知
-    const tier = shotQualityTier(s)
-    if (tier === null) hasUnknown = true
-    else seen.add(tier)
-  }
-  return { tiers: Array.from(seen).sort(compareQualityTier), hasUnknown }
 }
 
 /** 分组所在日期：组内最晚的 shot_on；都没有时退回开播时刻的日期部分；再没有为 null。 */
@@ -128,7 +111,6 @@ export function mergePage(groups: ShotGroup[], page: ShotSearchPage): ShotGroup[
       startedAt: info?.startedAt ?? prev?.startedAt ?? null,
       info,
       shots,
-      ...summarize(shots),
     })
   })
 
