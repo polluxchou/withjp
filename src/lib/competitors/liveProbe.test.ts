@@ -1073,6 +1073,25 @@ test('Auto 但子菜单始终不出现 → null，等待不超过上界', async 
   assert.ok(page.clock.now >= QUALITY_WAIT.submenuMs, '确实等满了子菜单的预算')
 })
 
+// 真实直播间（简体中文界面）：画质行值是「原画」，子菜单是 自动 / 原画 / 1080p60 …
+test('中文界面「原画」/ 繁体「原畫」→ { original, auto: false }', async () => {
+  for (const [value, label] of [['原画', '画质'], ['原畫', '畫質'], [' 原画 ', '画质']] as const) {
+    const page = makeQualityPage({ value, label })
+    const before = page.doc.activeElement
+    assert.deepEqual(await qualityFactory(page.win, page.doc)(), { tier: 'original', auto: false }, value)
+    assertClean(page, before)
+    assert.equal(page.state.submenuOpen, false, '第一层就读到了，不必悬停画质行')
+  }
+})
+
+test('中文界面「自动」：子菜单勾选项「自动(原画)」也解析成 original / auto', async () => {
+  assert.deepEqual((await readQuality({ value: '自动', checked: '自动(原画)', label: '画质' })).result, { tier: 'original', auto: true })
+})
+
+test('标签不在词表里、值是「原画」且只有这一行 → 兜底接受', async () => {
+  assert.deepEqual((await readQuality({ value: '原画', label: 'Foo' })).result, { tier: 'original', auto: false })
+})
+
 test('第一层值既不是档位也不是 Auto → null', async () => {
   for (const value of ['4K', 'High', '1080', 'p60']) assert.equal((await readQuality({ value, label: 'Quality' })).result, null, value)
 })
