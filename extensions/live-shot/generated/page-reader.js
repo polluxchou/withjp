@@ -434,6 +434,8 @@ export async function readLivePage(cfg) {
   // 与 quality.ts 的 TIER_RE 同一规则：trim、小写后整串匹配
   var TIER_RE = /^(?:original|(\d{3,4})p(\d{2,3})?)$/
   var LABEL_RE = /quality|画质|畫質|画質|清晰度/i
+  // 本地化界面里 Original 档位的显示名，整串匹配后存成 original。原画 = 真实直播间简体中文界面实测；原畫 为繁体写法
+  var ORIGINAL_RE = /^(?:原画|原畫)$/
   // 后面不能紧跟英文字母：automatic / autoplay 不是 Auto
   var AUTO_RE = /^(?:auto|自动|自動|オート)(?![a-z])/i
   var AUTO_TIER_RE = /^(?:auto|自动|自動|オート)\s*[（(]\s*([^）)]*?)\s*[）)]$/i
@@ -447,6 +449,7 @@ export async function readLivePage(cfg) {
   function textOf(n) { return n && n.textContent ? String(n.textContent).trim() : '' }
   function parseTier(raw) {
     var v = String(raw || '').trim().toLowerCase()
+    if (ORIGINAL_RE.test(v)) return 'original'
     return TIER_RE.test(v) ? v : null
   }
   function isAuto(raw) { return AUTO_RE.test(String(raw || '').trim()) }
