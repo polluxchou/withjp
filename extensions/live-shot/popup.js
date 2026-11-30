@@ -402,7 +402,7 @@ async function uploadCurrent() {
 // ---- 放大确认页 ----------------------------------------------------------------
 
 function openDetail(id) {
-  if (capturing) return // 截图中版面上移，这一下多半是双击「再截一张」的第二下
+  if (gate.holder() === CAPTURE) return // 截图中版面上移，这一下多半是双击「再截一张」的第二下
   const it = stashItems.find((x) => x.id === id)
   if (!it) return
   resetDetail()
