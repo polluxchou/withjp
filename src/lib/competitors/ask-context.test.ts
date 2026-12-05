@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildAskContext, dayIn, followersOf, shotsOf } from './ask-context.ts'
+import { DEVICE_DAYS, LIVE_SEEN_AT_LIMIT, buildAskContext, dayIn, deviceDaysOf, followersOf, shotsOf } from './ask-context.ts'
 import { packLiveSessions } from './liveSessionPack.ts'
 import { RULER_WINDOW_DAYS } from './regionRuler.ts'
 import type { CompetitorBoard, CompetitorShot, CompetitorSnapshot, CompetitorWithHistory, HistoryPoint } from './types.ts'
@@ -76,17 +76,42 @@ function board(competitors: CompetitorWithHistory[]): CompetitorBoard {
   return { competitors, canEdit: true, shotAxis: [], shotsLoadedFrom: null }
 }
 
-test('meta.todayTokyo 按东京日算，跨日不会错一天', () => {
-  // UTC 15:30 == 东京次日 00:30。若误用 UTC 会得到 08-19。
-  const ctx = buildAskContext(board([]), new Date('2026-08-19T15:30:00Z'), 'zh')
-  assert.equal(ctx.meta.todayTokyo, '2026-08-20')
+test('meta.todayUtc / nowUtc 按 UTC 日历，不随设备时区变', () => {
+  // UTC 15:30 == 东京次日 00:30；数据包一律 UTC，仍是 08-19。
+  const now = new Date('2026-08-19T15:30:00Z')
+  for (const tz of ['UTC', 'Asia/Tokyo', 'America/Los_Angeles']) {
+    const ctx = buildAskContext(board([]), now, tz)
+    assert.equal(ctx.meta.todayUtc, '2026-08-19')
+    assert.equal(ctx.meta.nowUtc, '2026-08-19 15:30')
+  }
 })
 
-test('meta.displayTimeZone 跟界面语言走', () => {
+test('meta.deviceTimeZone：合法 IANA 原样，缺失/非法回落 UTC', () => {
   const now = new Date('2026-08-19T15:30:00Z')
-  assert.equal(buildAskContext(board([]), now, 'zh').meta.displayTimeZone, 'Asia/Shanghai')
-  assert.equal(buildAskContext(board([]), now, 'ja').meta.displayTimeZone, 'Asia/Tokyo')
-  assert.equal(buildAskContext(board([]), now, 'en').meta.displayTimeZone, 'America/Los_Angeles')
+  assert.equal(buildAskContext(board([]), now, 'Asia/Shanghai').meta.deviceTimeZone, 'Asia/Shanghai')
+  assert.equal(buildAskContext(board([]), now).meta.deviceTimeZone, 'UTC')
+  assert.equal(buildAskContext(board([]), now, 'zh').meta.deviceTimeZone, 'UTC')
+  assert.equal(buildAskContext(board([]), now, 'Not/AZone').meta.deviceTimeZone, 'UTC')
+})
+
+test('meta.deviceDays：设备上的今天/昨天换成 UTC 区间（东京跨日）', () => {
+  // UTC 15:30 == 东京 08-20 00:30：设备上的今天是 08-20，对应 UTC 08-19 15:00 ~ 08-20 15:00
+  const days = buildAskContext(board([]), new Date('2026-08-19T15:30:00Z'), 'Asia/Tokyo').meta.deviceDays
+  assert.equal(days.length, DEVICE_DAYS)
+  assert.deepEqual(days[0], { daysAgo: 0, date: '2026-08-20', utcFrom: '2026-08-19 15:00', utcTo: '2026-08-20 15:00' })
+  assert.deepEqual(days[1], { daysAgo: 1, date: '2026-08-19', utcFrom: '2026-08-18 15:00', utcTo: '2026-08-19 15:00' })
+})
+
+test('meta.deviceDays：西半球 + 夏令时切换那天是 23 小时', () => {
+  // 2026-03-08 美西进入夏令时：当天 00:00 PST = 08:00Z，次日 00:00 PDT = 07:00Z
+  const days = deviceDaysOf(new Date('2026-03-09T20:00:00Z'), 'America/Los_Angeles', 2)
+  assert.deepEqual(days[0], { daysAgo: 0, date: '2026-03-09', utcFrom: '2026-03-09 07:00', utcTo: '2026-03-10 07:00' })
+  assert.deepEqual(days[1], { daysAgo: 1, date: '2026-03-08', utcFrom: '2026-03-08 08:00', utcTo: '2026-03-09 07:00' })
+})
+
+test('meta.deviceDays：设备在 UTC 时与 UTC 日历重合', () => {
+  const days = deviceDaysOf(new Date('2026-12-05T03:00:00Z'), 'UTC', 1)
+  assert.deepEqual(days[0], { daysAgo: 0, date: '2026-12-05', utcFrom: '2026-12-05 00:00', utcTo: '2026-12-06 00:00' })
 })
 
 test('meta.captureNote 始终存在且点明「缺席只代表未采集」', () => {
@@ -262,7 +287,7 @@ function shot(over: Partial<CompetitorShot> = {}): CompetitorShot {
 }
 
 test('liveHabit: 三场同档达到门槛，confidence 为 ok', () => {
-  // 三场都在东京 21:2x → zh 界面（上海，比东京晚一小时）应显示 20:2x。
+  // 三场都在 UTC 12:2x → 数据包一律 UTC，档位显示 12:2x。
   const ctx = buildAskContext(
     board([comp({
       shots: [
@@ -277,11 +302,11 @@ test('liveHabit: 三场同档达到门槛，confidence 为 ok', () => {
   const h = ctx.competitors[0].liveHabit
   assert.equal(h.confidence, 'ok')
   assert.equal(h.slots.length, 1)
-  assert.equal(h.slots[0].at, '20:28')
+  assert.equal(h.slots[0].at, '12:28')
   assert.equal(h.slots[0].sessions, 3)
   assert.equal(h.sessionsInWindow, 3)
   assert.equal(h.sessionsAllTime, 3)
-  assert.equal(h.latestStartedAtLocal, '2026-08-19 20:28')
+  assert.equal(h.latestStartedAtUtc, '2026-08-19 12:28')
 })
 
 /** 导入的开播记录（LIVE History），只覆盖测试关心的字段。 */
@@ -295,7 +320,7 @@ function importedSession(started_at: string, ended_at: string, competitor_id = '
 test('liveHabit: 只有导入的开播记录（没有截图）也能成档——场次来源是导入与截图合并后的', () => {
   // 之前 liveHabit 只吃截图的 stream_started_at：一个号导入了 3 场开播记录、却一张截图都没有，
   // 模型会读到「0 场、证据不足」。现在合并两个来源，这三场都算。
-  // 三场都在东京 12:0x（03:0x UTC），ja 界面 = 东京时区，所以档位显示 12:0x。
+  // 三场都在 03:0x UTC，档位显示 03:0x（UTC）。
   const session = importedSession
   const ctx = buildAskContext(
     board([comp({
@@ -312,7 +337,7 @@ test('liveHabit: 只有导入的开播记录（没有截图）也能成档——
   const h = ctx.competitors[0].liveHabit
   assert.equal(h.sessionsInWindow, 3)
   assert.equal(h.slots[0].sessions, 3)
-  assert.equal(h.slots[0].at, '12:04')
+  assert.equal(h.slots[0].at, '03:04')
   assert.equal(h.confidence, 'ok')
   // 数据包里两处说的是同一件事：账号层 sessionsAllTime 与全局 coverage 必须同口径，
   // 不能出现「这个号播过 3 场、覆盖面却说 0 场有开播时刻」的自相矛盾。
@@ -395,23 +420,23 @@ test('liveHabit: 不足三场时 slots 为空且 confidence 为 insufficient，�
   const h = ctx.competitors[0].liveHabit
   assert.equal(h.confidence, 'insufficient')
   assert.deepEqual(h.slots, [])
-  assert.equal(h.latestStartedAtLocal, '2026-08-19 20:28')
+  assert.equal(h.latestStartedAtUtc, '2026-08-19 12:28')
 })
 
-test('liveHabit: 钟点随界面语言换算，同一时刻中日相差一小时', () => {
+test('liveHabit: 钟点一律 UTC，不随设备时区变', () => {
   const shots = [
     shot({ id: 's1', stream_started_at: '2026-08-19T12:28:00Z' }),
     shot({ id: 's2', stream_started_at: '2026-08-18T12:30:00Z' }),
     shot({ id: 's3', stream_started_at: '2026-08-17T12:26:00Z' }),
   ]
   const now = new Date('2026-08-20T01:00:00Z')
-  const zh = buildAskContext(board([comp({ shots })]), now, 'zh')
-  const ja = buildAskContext(board([comp({ shots })]), now, 'ja')
-  assert.equal(zh.competitors[0].liveHabit.slots[0].at, '20:28')
-  assert.equal(ja.competitors[0].liveHabit.slots[0].at, '21:28')
+  const sh = buildAskContext(board([comp({ shots })]), now, 'Asia/Shanghai')
+  const la = buildAskContext(board([comp({ shots })]), now, 'America/Los_Angeles')
+  assert.equal(sh.competitors[0].liveHabit.slots[0].at, '12:28')
+  assert.equal(la.competitors[0].liveHabit.slots[0].at, '12:28')
 })
 
-test('liveHabit: 窗口只挡"规律"不挡"事实"——场次太旧时 slots/sessionsInWindow 归零，但 latestStartedAtLocal 仍如实报告', () => {
+test('liveHabit: 窗口只挡"规律"不挡"事实"——场次太旧时 slots/sessionsInWindow 归零，但 latestStartedAtUtc 仍如实报告', () => {
   // 三场都在 2026-02，now 是 2026-08-20：早就过了 RULER_WINDOW_DAYS，
   // 场次数够但太旧，不能说这就是「现在」的作息——这一半是推论，该被窗口挡住。
   // 但"上一次开播是什么时候"是硬事实，不该被同一道窗口连带删掉：
@@ -433,10 +458,10 @@ test('liveHabit: 窗口只挡"规律"不挡"事实"——场次太旧时 slots/s
   assert.deepEqual(h.slots, [])
   assert.equal(h.sessionsInWindow, 0)
   assert.equal(h.sessionsAllTime, 3)
-  assert.equal(h.latestStartedAtLocal, '2026-02-19 20:28')
+  assert.equal(h.latestStartedAtUtc, '2026-02-19 12:28')
 })
 
-test('liveHabit: 未来时刻的开播记录（脏数据）被排除，不会成为 latestStartedAtLocal', () => {
+test('liveHabit: 未来时刻的开播记录（脏数据）被排除，不会成为 latestStartedAtUtc', () => {
   const ctx = buildAskContext(
     board([comp({
       shots: [
@@ -447,10 +472,10 @@ test('liveHabit: 未来时刻的开播记录（脏数据）被排除，不会成
     new Date('2026-08-20T01:00:00Z'),
     'zh',
   )
-  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtLocal, '2026-08-19 20:28')
+  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtUtc, '2026-08-19 12:28')
 })
 
-test('liveHabit: recentSessionsLocal 只取窗口内的场次，窗口外的旧场次不会混进来', () => {
+test('liveHabit: recentSessionsUtc 只取窗口内的场次，窗口外的旧场次不会混进来', () => {
   const ctx = buildAskContext(
     board([comp({
       shots: [
@@ -460,7 +485,7 @@ test('liveHabit: recentSessionsLocal 只取窗口内的场次，窗口外的旧�
     })]),
     new Date('2026-08-20T01:00:00Z'), 'zh',
   )
-  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsLocal, ['2026-08-19 20:00'])
+  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsUtc, ['2026-08-19 12:00'])
 })
 
 test('liveHabit: windowDays 与 regionRuler 的 RULER_WINDOW_DAYS 是同一个值(导入复用,不是抄一份字面量)', () => {
@@ -476,38 +501,27 @@ test('liveHabit: 窗口边界——恰好落在 cutoff 那一刻的场次仍算�
     board([comp({ shots: [shot({ stream_started_at: atCutoff })] })]),
     now, 'zh',
   )
-  // atCutoff 在 zh(Asia/Shanghai, +8h) 下是 09:00，同一天。
-  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsLocal, ['2026-08-06 09:00'])
+  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsUtc, ['2026-08-06 01:00'])
 })
 
-test('liveHabit.latestStartedAtLocal: UTC 与本地日期跨天时按当地日历显示，不是原样透传', () => {
-  // UTC 15:30 == 东京次日 00:30——passthrough(直接透传 ISO)会显示成 "2026-08-19 15:30"，
-  // 正确答案应该是 "2026-08-20 00:30"。
+test('liveHabit.latestStartedAtUtc: 原样给 UTC 时刻，设备在东京也不换算成次日', () => {
+  // UTC 15:30 == 东京次日 00:30；数据包给 UTC，换算交给 meta.deviceDays 的区间比对。
   const ctx = buildAskContext(
     board([comp({ shots: [shot({ stream_started_at: '2026-08-19T15:30:00Z' })] })]),
-    new Date('2026-08-21T00:00:00Z'), 'ja',
+    new Date('2026-08-21T00:00:00Z'), 'Asia/Tokyo',
   )
-  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtLocal, '2026-08-20 00:30')
+  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtUtc, '2026-08-19 15:30')
 })
 
-test('liveHabit.latestStartedAtLocal: 同一时刻在 zh/ja 下相差一小时', () => {
-  const startedAt = '2026-08-19T12:28:00Z'
-  const now = new Date('2026-08-20T01:00:00Z')
-  const zh = buildAskContext(board([comp({ shots: [shot({ stream_started_at: startedAt })] })]), now, 'zh')
-  const ja = buildAskContext(board([comp({ shots: [shot({ stream_started_at: startedAt })] })]), now, 'ja')
-  assert.equal(zh.competitors[0].liveHabit.latestStartedAtLocal, '2026-08-19 20:28')
-  assert.equal(ja.competitors[0].liveHabit.latestStartedAtLocal, '2026-08-19 21:28')
-})
-
-test('liveHabit.latestStartedAtLocal: 跨年记录带正确的年份，不会被读成今年', () => {
+test('liveHabit.latestStartedAtUtc: 跨年记录带正确的年份，不会被读成今年', () => {
   const ctx = buildAskContext(
     board([comp({ shots: [shot({ stream_started_at: '2025-11-03T12:00:00Z' })] })]),
     new Date('2026-08-20T01:00:00Z'), 'zh',
   )
-  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtLocal, '2025-11-03 20:00')
+  assert.equal(ctx.competitors[0].liveHabit.latestStartedAtUtc, '2025-11-03 12:00')
 })
 
-test('liveHabit.recentSessionsLocal: 保持按时刻降序（新的在前）', () => {
+test('liveHabit.recentSessionsUtc: 保持按时刻降序（新的在前）', () => {
   const ctx = buildAskContext(
     board([comp({
       shots: [
@@ -518,8 +532,8 @@ test('liveHabit.recentSessionsLocal: 保持按时刻降序（新的在前）', (
     })]),
     new Date('2026-08-20T01:00:00Z'), 'zh',
   )
-  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsLocal, [
-    '2026-08-19 20:00', '2026-08-18 20:00', '2026-08-17 20:00',
+  assert.deepEqual(ctx.competitors[0].liveHabit.recentSessionsUtc, [
+    '2026-08-19 12:00', '2026-08-18 12:00', '2026-08-17 12:00',
   ])
 })
 
@@ -596,7 +610,7 @@ test('shots: 采集时刻最新但未标日期的截图仍参与 lastShotUptimeM
   assert.equal(ctx.competitors[0].shots.lastShotUptimeMinutes, 210)
 })
 
-test('shots: lastShotUptimeAtLocal 标注 lastShotUptimeMinutes 所属的采集时刻,不能默认等于 lastOn', () => {
+test('shots: lastShotUptimeAtUtc 标注 lastShotUptimeMinutes 所属的采集时刻,不能默认等于 lastOn', () => {
   // 最新一张(08-19)没有开播时刻算不出时长；上一张(08-12)才算得出 180 分钟。
   // 数据包里若只有 lastShotUptimeMinutes 没有归属时刻,模型会默认把这个数字
   // 配到 lastOn(08-19)头上,读成"8/19 已经播了 3 小时"——实际差了 7 天。
@@ -607,22 +621,20 @@ test('shots: lastShotUptimeAtLocal 标注 lastShotUptimeMinutes 所属的采集�
   const s = ctx.competitors[0].shots
   assert.equal(s.lastOn, '2026-08-19')
   assert.equal(s.lastShotUptimeMinutes, 180)
-  assert.equal(s.lastShotUptimeAtLocal, '2026-08-12 22:00')
+  assert.equal(s.lastShotUptimeAtUtc, '2026-08-12 14:00')
 })
 
-test('shots.lastShotUptimeAtLocal: UTC 与本地日期跨天时按当地日历显示，不是原样透传', () => {
-  // UTC 16:00 == 东京次日 01:00——passthrough 会显示 "2026-08-19 16:00"，
-  // 正确答案是 "2026-08-20 01:00"。
-  const s = shot({ id: 'a', shot_on: '2026-08-19', stream_started_at: '2026-08-19T12:00:00Z', captured_at: '2026-08-19T16:00:00Z' })
-  const ctx = buildAskContext(board([comp({ shots: [s] })]), new Date('2026-08-20T02:00:00Z'), 'ja')
-  assert.equal(ctx.competitors[0].shots.lastShotUptimeAtLocal, '2026-08-20 01:00')
+test('shots.lastShotUptimeAtUtc: 原样给 UTC 时刻，设备在东京也不换算成次日', () => {
+  const s = shot({ id: 'a', shot_on: '2026-08-20', stream_started_at: '2026-08-19T12:00:00Z', captured_at: '2026-08-19T16:00:00Z' })
+  const ctx = buildAskContext(board([comp({ shots: [s] })]), new Date('2026-08-20T02:00:00Z'), 'Asia/Tokyo')
+  assert.equal(ctx.competitors[0].shots.lastShotUptimeAtUtc, '2026-08-19 16:00')
 })
 
 test('shots: 没有任何截图时形状完整且不抛异常', () => {
   const ctx = buildAskContext(board([comp({})]), new Date('2026-08-20T01:00:00Z'), 'zh')
   assert.deepEqual(ctx.competitors[0].shots, {
-    total: 0, capturedDates: [], lastOn: null, liveSeenDates: [], lastLiveSeenAtLocal: null,
-    peakViewersAllTime: null, lastShotUptimeMinutes: null, lastShotUptimeAtLocal: null,
+    total: 0, capturedDates: [], lastOn: null, liveSeenDates: [], liveSeenAtUtc: [],
+    peakViewersAllTime: null, lastShotUptimeMinutes: null, lastShotUptimeAtUtc: null,
   })
 })
 
@@ -630,7 +642,7 @@ test('shotsOf: 直接单测，不必经过 buildAskContext/comp()/board() 造出
   const s = shotsOf([
     shot({ id: 'a', shot_on: '2026-08-19', viewer_count: 300 }),
     shot({ id: 'b', shot_on: '2026-08-17', viewer_count: 900 }),
-  ], 'Asia/Shanghai')
+  ])
   assert.deepEqual(s.capturedDates, ['2026-08-19', '2026-08-17'])
   assert.equal(s.lastOn, '2026-08-19')
   assert.equal(s.peakViewersAllTime, 900)
@@ -641,10 +653,30 @@ test('shots.liveSeenDates: 只收带在线人数或开播时刻的截图（直�
     shot({ id: 'a', shot_on: '2026-12-04', viewer_count: 52, stream_started_at: null, captured_at: '2026-12-04T10:30:00Z' }),
     shot({ id: 'b', shot_on: '2026-12-03', viewer_count: null, stream_started_at: null, captured_at: null }),
     shot({ id: 'c', shot_on: '2026-11-30', viewer_count: null, stream_started_at: '2026-11-30T10:51:00Z', captured_at: '2026-11-30T11:00:00Z' }),
-  ], 'Asia/Tokyo')
+  ])
   assert.deepEqual(s.capturedDates, ['2026-12-04', '2026-12-03', '2026-11-30'])
   assert.deepEqual(s.liveSeenDates, ['2026-12-04', '2026-11-30'])
-  assert.equal(s.lastLiveSeenAtLocal, '2026-12-04 19:30')
+  assert.deepEqual(s.liveSeenAtUtc, ['2026-12-04 10:30', '2026-11-30 11:00'])
+})
+
+test('shots 日期按 captured_at 的 UTC 日：东京已跨日的 shot_on 不再让日期多一天', () => {
+  // 真实案例（@kittybell.jp）：captured_at 2026-11-30T15:13Z，shot_on 按东京记成 12-01。
+  const s = shotsOf([
+    shot({ id: 'a', shot_on: '2026-12-01', viewer_count: 54, captured_at: '2026-11-30T15:13:41Z' }),
+  ])
+  assert.deepEqual(s.capturedDates, ['2026-11-30'])
+  assert.deepEqual(s.liveSeenDates, ['2026-11-30'])
+  assert.deepEqual(s.liveSeenAtUtc, ['2026-11-30 15:13'])
+})
+
+test('shots.liveSeenAtUtc：同一分钟去重、降序、最多 LIVE_SEEN_AT_LIMIT 条', () => {
+  const many = Array.from({ length: LIVE_SEEN_AT_LIMIT + 5 }, (_, i) =>
+    shot({ id: `s${i}`, viewer_count: 10, captured_at: new Date(Date.UTC(2026, 10, 1 + i, 10)).toISOString() }))
+  const dup = shot({ id: 'dup', viewer_count: 10, captured_at: '2026-11-25T10:00:30Z' })
+  const s = shotsOf([...many, dup])
+  assert.equal(s.liveSeenAtUtc.length, LIVE_SEEN_AT_LIMIT)
+  assert.equal(s.liveSeenAtUtc[0], '2026-11-25 10:00')
+  assert.equal(new Set(s.liveSeenAtUtc).size, s.liveSeenAtUtc.length)
 })
 
 test('身份字段：显示名三级回退 快照名 → 竞品名 → handle', () => {

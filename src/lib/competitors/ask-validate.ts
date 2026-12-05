@@ -10,6 +10,7 @@
 // 相对路径 + .ts 后缀：node --test 不认 tsconfig 的 @/ 别名（同 ask-context.ts
 // / localeZone.ts 的做法）。
 import { defaultLocale, isLocale } from '../../i18n/routing.ts'
+import { safeTimeZone } from './ask-context.ts'
 
 export interface AskTurn {
   role: 'user' | 'assistant'
@@ -17,7 +18,7 @@ export interface AskTurn {
 }
 
 export type ParsedAskBody =
-  | { ok: true; turns: AskTurn[]; locale: string }
+  | { ok: true; turns: AskTurn[]; locale: string; timeZone: string }
   | { ok: false; message: string }
 
 /** 单条消息内容的长度上限（字符数）。 */
@@ -78,7 +79,7 @@ export function parseAskBody(body: unknown): ParsedAskBody {
   if (typeof body !== 'object' || body === null) {
     return { ok: false, message: 'body must be an object' }
   }
-  const { messages, locale } = body as { messages?: unknown; locale?: unknown }
+  const { messages, locale, timeZone } = body as { messages?: unknown; locale?: unknown; timeZone?: unknown }
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return { ok: false, message: 'messages must be a non-empty array' }
@@ -103,7 +104,9 @@ export function parseAskBody(body: unknown): ParsedAskBody {
   const turns: AskTurn[] = shaped.map((t) => ({ role: t.role, content: t.content }))
 
   const localeStr = typeof locale === 'string' ? locale : undefined
-  return { ok: true, turns, locale: isLocale(localeStr) ? localeStr : DEFAULT_LOCALE }
+  // timeZone：提问设备的 IANA 时区（例如 Asia/Shanghai），只用来把"今天/昨天"换成 UTC 区间；
+  // 不认识的值回落 UTC，不报错（老客户端不带这个字段）。
+  return { ok: true, turns, locale: isLocale(localeStr) ? localeStr : DEFAULT_LOCALE, timeZone: safeTimeZone(timeZone) }
 }
 
 /**

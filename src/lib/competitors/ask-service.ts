@@ -28,7 +28,7 @@ export interface AskServiceDeps {
 }
 
 /**
- * 跑一轮竞品问答对话。rawBody 是未校验的输入（{ messages, locale? }）——
+ * 跑一轮竞品问答对话。rawBody 是未校验的输入（{ messages, locale?, timeZone? }）——
  * parseAskBody 是这份数据在成为 prompt 的一部分之前唯一的校验点：role 白名单、
  * 内容长度上限、locale 白名单。调用方（/api/intent 的 competitor 分支）不得
  * 在这之前自己再做一遍更弱的校验，见本文件调用方的注释。
@@ -60,10 +60,9 @@ export async function runAskConversation(
     return { ok: false, code: 'board', message: 'Failed to load competitor board data' }
   }
 
-  // now 由这里注入（唯一允许读时钟的地方）——buildAskContext 的日期口径
-  // 依赖 Asia/Tokyo，不能用 todayLocal()（读运行环境时区，在 Vercel 上是
-  // UTC），见 ask-context.ts 顶部注释与设计文档 §7。
-  const ctx = buildAskContext(boardRes.data, new Date(), parsed.locale)
+  // now 由这里注入（唯一允许读时钟的地方）。数据包一律 UTC；parsed.timeZone 是提问设备的
+  // 时区，只用来生成 meta.deviceDays（设备上的今天/昨天 → UTC 区间）。
+  const ctx = buildAskContext(boardRes.data, new Date(), parsed.timeZone)
   const chat = deps?.chat ?? deepseekChat
   const result = await chat(buildSystemPrompt(ctx, parsed.locale), turns)
 

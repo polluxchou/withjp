@@ -134,6 +134,8 @@ function CommandPanelInner() {
       const body = {
         text,
         locale,
+        // 设备时区：竞品问答把"今天/昨天"换成 UTC 区间用（数据一律 UTC）
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         history: askHistoryOf(turns),
         ...(prior ? { prior } : {}),
         ...(venueProvider ? { scope: 'venue', venueItems: venueProvider.getItems() } : {}),

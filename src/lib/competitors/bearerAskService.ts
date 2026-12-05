@@ -58,10 +58,10 @@ export function createBearerAskHandlers(deps: BearerAskDeps) {
       return fail(400, 'invalid_json')
     }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'invalid_json')
-    // 只把 messages / locale 两个字段交下去：其余字段一律不透传（形状校验仍由 parseAskBody 负责）
-    const { messages, locale } = body as { messages?: unknown; locale?: unknown }
+    // 只把 messages / locale / timeZone 交下去：其余字段一律不透传（形状校验仍由 parseAskBody 负责）
+    const { messages, locale, timeZone } = body as { messages?: unknown; locale?: unknown; timeZone?: unknown }
 
-    const result = await deps.ask(actor.id, { messages, locale })
+    const result = await deps.ask(actor.id, { messages, locale, timeZone })
     if (!result.ok) return fail(STATUS_OF[result.code] ?? 500, result.code)
     return { status: 200, body: { data: { answer: result.answer }, error: null } }
   }
