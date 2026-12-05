@@ -3,8 +3,8 @@
 // 两类断言,分工明确:
 // - 规则内容(是否算术/是否可比较/措辞要求…)全部对 RULES 原文本身断言,
 //   而不是对 buildSystemPrompt(ctx, locale) 的完整输出断言。原因:完整
-//   输出里混进了 15k token 的数据包 JSON,字段名(insufficient/todayTokyo/
-//   displayTimeZone/sessionsInWindow…)在包里天然就会出现,拿它们当规则
+//   输出里混进了 15k token 的数据包 JSON,字段名(insufficient/todayUtc/
+//   deviceDays/sessionsInWindow…)在包里天然就会出现,拿它们当规则
 //   存在与否的证据等于没测——删掉整条规则,包里同名字段还在,断言照样过。
 //   评审用"删除探测"证实了这一点(见本文件末尾的 kill-table 记录)。
 // - 结构性断言(整包原样嵌入/语言指令位置/未知 locale 回退)才对完整输出
@@ -147,7 +147,7 @@ test('prompt 内嵌完整且未改写的上下文包 JSON,覆盖真实竞品字�
   assert.ok(p.includes(JSON.stringify(CTX, null, 2)))
   // 顺带确认 fixture 本身没有退化成空壳——否则上面这条断言会假阳性地过。
   assert.equal(CTX.competitors[0].followers.confidence, 'ok')
-  assert.equal(CTX.competitors[0].liveHabit.latestStartedAtLocal, '2026-08-19 20:28')
+  assert.equal(CTX.competitors[0].liveHabit.latestStartedAtUtc, '2026-08-19 12:28')
 })
 
 test('语言指令随 locale 切换,未知 locale 回落中文', () => {
@@ -168,10 +168,10 @@ test('语言指令排在数据包之后,且带"不受中文规则文案影响"�
   assert.ok(!p.includes(ANSWER_LANGUAGE.zh))
 })
 
-test('规则1:禁止算术,数字必须原样引用;日期偏移推算不算算术', () => {
+test('规则1:禁止算术,数字必须原样引用;时区换算也不做,改查 deviceDays', () => {
   assert.ok(FLAT_RULES.includes(flat('不做任何算术')))
   assert.ok(FLAT_RULES.includes(flat('不要相加、相减、求平均、估算或外推')))
-  assert.ok(FLAT_RULES.includes(flat('不算本条')), '日期偏移推算的豁免必须存在,否则"昨天"都答不出来')
+  assert.ok(FLAT_RULES.includes(flat('一律查 meta.deviceDays')), '"昨天"要有查表的出路,否则答不出来')
 })
 
 test('规则2:insufficient 门槛只挡变化/规律结论,followers.latest/on 例外可用于规模排名', () => {
@@ -186,21 +186,21 @@ test('规则3:采集派生字段(不止 capturedDates)只回答"采到了什么"
   assert.ok(FLAT_RULES.includes(flat('绝不能推断为没有开播')))
   assert.ok(FLAT_RULES.includes(flat('正确措辞')))
   assert.ok(FLAT_RULES.includes(flat('错误措辞')))
-  // 覆盖面扩展到 recentSessionsLocal/latestStartedAtLocal 等字段,不止
+  // 覆盖面扩展到 recentSessionsUtc/latestStartedAtUtc 等字段,不止
   // capturedDates 一个——这是本轮评审 I2 的修复点。
-  assert.ok(FLAT_RULES.includes(flat('liveHabit.recentSessionsLocal')))
-  assert.ok(FLAT_RULES.includes(flat('liveHabit.latestStartedAtLocal')))
+  assert.ok(FLAT_RULES.includes(flat('liveHabit.recentSessionsUtc')))
+  assert.ok(FLAT_RULES.includes(flat('liveHabit.latestStartedAtUtc')))
 })
 
-test('规则4:liveHabit 的 insufficient 门槛也盖住 sessionsInWindow 与 recentSessionsLocal 的原始时刻,且按形状而非关键词判断', () => {
-  assert.ok(FLAT_RULES.includes(flat('还包括 sessionsInWindow 与 recentSessionsLocal')))
+test('规则4:liveHabit 的 insufficient 门槛也盖住 sessionsInWindow 与 recentSessionsUtc 的原始时刻,且按形状而非关键词判断', () => {
+  assert.ok(FLAT_RULES.includes(flat('还包括 sessionsInWindow 与 recentSessionsUtc')))
   // 形状化的三条硬约束——用词不设防、只卡"并列时刻/归纳性措辞"这个结构,
   // 绕不过「不说"经常"就算合规」这种最省事的规避。
   assert.ok(FLAT_RULES.includes(flat('不能在同一句话里并列两个及以上开播时刻')))
   assert.ok(FLAT_RULES.includes(flat('不能使用「都在」「前后」「差不多」「集中在」')))
 })
 
-test('规则5:latestStartedAtLocal 不受第4条约束,但措辞必须是"采集到的"而非"上次开播"', () => {
+test('规则5:latestStartedAtUtc 不受第4条约束,但措辞必须是"采集到的"而非"上次开播"', () => {
   assert.ok(FLAT_RULES.includes(flat('不受第 4 条约束')))
   assert.ok(FLAT_RULES.includes(flat('不能被当成规律的证据')))
   // C2 的修复点:字段代表的是"采集到的最近一场",不是"最近一场"本身。
@@ -214,9 +214,9 @@ test('规则6:peakViewersAllTime 是全量历史峰值,不是最近一场的峰�
   assert.ok(FLAT_RULES.includes(flat('请附上 shots.total')))
 })
 
-test('规则7:lastShotUptimeMinutes 归属 lastShotUptimeAtLocal 而非 lastOn,且是下限', () => {
+test('规则7:lastShotUptimeMinutes 归属 lastShotUptimeAtUtc 而非 lastOn,且是下限', () => {
   assert.ok(FLAT_RULES.includes(flat('lastShotUptimeMinutes')))
-  assert.ok(FLAT_RULES.includes(flat('lastShotUptimeAtLocal')))
+  assert.ok(FLAT_RULES.includes(flat('lastShotUptimeAtUtc')))
   assert.ok(FLAT_RULES.includes(flat('不一定是 lastOn')))
   assert.ok(FLAT_RULES.includes(flat('是这场直播时长的下限')))
 })
@@ -229,14 +229,19 @@ test('规则8:regionMismatch 为 true 时必须提示冲突;为 false 不等于r
   assert.ok(FLAT_RULES.includes(flat('确认无误')))
 })
 
-test('规则9:相对日期以 meta.todayTokyo 为基准;四个 *Local 字段已换算,不可再转时区', () => {
-  assert.ok(FLAT_RULES.includes(flat('todayTokyo')))
-  assert.ok(FLAT_RULES.includes(flat('meta.displayTimeZone 换算好了')))
-  assert.ok(FLAT_RULES.includes(flat('不要再自己做时区转换')))
-  // C1 的修复点:不止 slots[].at,latestStartedAtLocal/recentSessionsLocal[]/
-  // lastShotUptimeAtLocal 三个字段同样已经是本地时间,不是 UTC。
-  assert.ok(FLAT_RULES.includes(flat('liveHabit.latestStartedAtLocal')))
-  assert.ok(FLAT_RULES.includes(flat('shots.lastShotUptimeAtLocal')))
+test('规则9:数据全是 UTC;设备上的"今天/昨天"查 meta.deviceDays 的 UTC 区间,不自己换算', () => {
+  assert.ok(FLAT_RULES.includes(flat('数据包里的日期和时刻全部是 UTC')))
+  assert.ok(FLAT_RULES.includes(flat('meta.deviceTimeZone')))
+  assert.ok(FLAT_RULES.includes(flat('[utcFrom, utcTo)')))
+  assert.ok(FLAT_RULES.includes(flat('不要自己换算成')))
+  // 每个时刻字段都要点名,漏一个模型就可能把它当本地时间读
+  for (const f of ['liveHabit.latestStartedAtUtc', 'liveHabit.recentSessionsUtc[]', 'shots.lastShotUptimeAtUtc', 'shots.liveSeenAtUtc[]', 'shots.capturedDates', 'shots.liveSeenDates']) {
+    assert.ok(FLAT_RULES.includes(flat(f)), f)
+  }
+})
+
+test('规则3 例外:在播的正向证据按 deviceDays 区间比对 liveSeenAtUtc', () => {
+  assert.ok(FLAT_RULES.includes(flat('liveSeenAtUtc 有没有时刻落在 [utcFrom, utcTo) 里')))
 })
 
 test('规则10:null 只代表未记录/未采到,不是 0 也不是"没有";delta 的 0 与 null 要分清', () => {

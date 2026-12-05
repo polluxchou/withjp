@@ -26,6 +26,19 @@ test('locale 为白名单内的字符串时原样保留', () => {
   if (result.ok) assert.equal(result.locale, 'ja')
 })
 
+test('timeZone：合法 IANA 原样保留，缺失/非法/超长回落 UTC', () => {
+  const ok = (tz: unknown) => {
+    const r = parseAskBody({ messages: [turn('user', 'hi')], timeZone: tz })
+    assert.ok(r.ok)
+    return r.ok ? r.timeZone : null
+  }
+  assert.equal(ok('Asia/Shanghai'), 'Asia/Shanghai')
+  assert.equal(ok(undefined), 'UTC')
+  assert.equal(ok('Mars/Olympus'), 'UTC')
+  assert.equal(ok(42), 'UTC')
+  assert.equal(ok('A'.repeat(65)), 'UTC')
+})
+
 test('locale 非字符串时忽略并回落 zh', () => {
   const result = parseAskBody({ messages: [turn('user', 'hi')], locale: 123 })
   assert.equal(result.ok, true)

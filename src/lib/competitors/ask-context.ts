@@ -6,7 +6,6 @@
 // 门槛都必须在这里算完——模型拿不到能自由推论的原料，就推不出错的结论。
 //
 // 零 IO、零时钟：now 由调用方注入，才能把跨日、跨时区的行为钉死在单测里。
-import { timeZoneForLocale } from '../time/localeZone.ts'
 import { liveSessionRows } from './liveSessionPack.ts'
 import { liveStartsOf } from './liveSessions.ts'
 import { recentSessionStarts, summarizeLiveHabit } from './liveSlots.ts'
@@ -18,8 +17,19 @@ import type { AskShot, CompetitorBoard, CompetitorWithHistory, HistoryPoint } fr
 
 const DAY_MS = 86_400_000
 
-/** 截图日期列（shot_on）按东京业务日落库，日期比较必须用同一个日历。 */
-const SHOT_TZ = 'Asia/Tokyo'
+/**
+ * 数据包里的日期与时刻一律用 UTC（pollux 2026-12-05 定）：问答的客户端（后台网页、
+ * 桌宠）分布在不同时区的设备上，统一 UTC 才不会各自换算出不同的日子。
+ * 用户口中的"今天/昨天"是设备时间，由 meta.deviceDays 预先换算成 UTC 起止，
+ * 模型只做比对、不做时区换算。
+ */
+const UTC = 'UTC'
+
+/** 「今天」往前给几天的设备日 → UTC 起止对照（含今天）。 */
+export const DEVICE_DAYS = 8
+
+/** liveSeenAtUtc 最多列几条（按采集时刻降序）。 */
+export const LIVE_SEEN_AT_LIMIT = 20
 
 export const CAPTURE_NOTE =
   '主页指标为每周人工触发采集；直播截图为半自动采集，仅在人工发起时抓取。'
@@ -40,9 +50,27 @@ export interface AskCoverage {
   sessionsWithStartTime: number
 }
 
+/** 设备上的某一天（设备时区的日历日）对应的 UTC 区间，左闭右开。 */
+export interface AskDeviceDay {
+  /** 0 = 设备上的今天，1 = 昨天…… */
+  daysAgo: number
+  /** 设备时区下的日期 YYYY-MM-DD。 */
+  date: string
+  /** 这一天 00:00（设备时间）对应的 UTC 时刻，YYYY-MM-DD HH:mm。 */
+  utcFrom: string
+  /** 下一天 00:00（设备时间）对应的 UTC 时刻（不含）。 */
+  utcTo: string
+}
+
 export interface AskMeta {
-  todayTokyo: string
-  displayTimeZone: string
+  /** 现在的 UTC 时刻 YYYY-MM-DD HH:mm。 */
+  nowUtc: string
+  /** UTC 日历的今天。数据包里所有日期都在 UTC 日历上。 */
+  todayUtc: string
+  /** 提问设备的 IANA 时区（请求里带的；没带或非法时为 UTC）。 */
+  deviceTimeZone: string
+  /** 设备上的最近 DEVICE_DAYS 天 → UTC 区间，用来把"今天/昨天/某天"换成 UTC 再查。 */
+  deviceDays: AskDeviceDay[]
   coverage: AskCoverage
   captureNote: string
 }
@@ -63,7 +91,7 @@ export interface AskFollowers {
 }
 
 export interface AskLiveSlot {
-  /** HH:mm，已按 meta.displayTimeZone 换算。 */
+  /** HH:mm（UTC）。 */
   at: string
   sessions: number
 }
@@ -82,13 +110,13 @@ export interface AskLiveHabit {
    */
   sessionsAllTime: number
   /**
-   * 最近一场开播时刻（YYYY-MM-DD HH:mm，已按 meta.displayTimeZone 换算）——
+   * 最近一场开播时刻（YYYY-MM-DD HH:mm，UTC）——
    * 这是硬事实，不受 windowDays 门槛限制，只挡未来时刻的脏数据（t <= now）。
    * 哪怕半年前才播过一次、早就够不上"规律"，"上一次是什么时候"这件事本身
    * 依然存在，不能因为推不出规律就连事实都不说——那会让这个字段和
    * meta.coverage.sessionsWithStartTime 在同一份数据包里自相矛盾。
    */
-  latestStartedAtLocal: string | null
+  latestStartedAtUtc: string | null
   confidence: Confidence
   /**
    * 门槛窗口天数，直接复用 regionRuler.ts 的 RULER_WINDOW_DAYS——同一张卡片上
@@ -96,46 +124,51 @@ export interface AskLiveHabit {
    */
   windowDays: number
   /**
-   * 窗口内去重后最近几场的时刻（YYYY-MM-DD HH:mm，已按 meta.displayTimeZone
-   * 换算，降序），给人核对这个档次是不是「新鲜」的证据。
+   * 窗口内去重后最近几场的时刻（YYYY-MM-DD HH:mm，UTC，降序），给人核对
+   * 这个档次是不是「新鲜」的证据。
    */
-  recentSessionsLocal: string[]
+  recentSessionsUtc: string[]
 }
 
 export interface AskShots {
   total: number
   /**
-   * 已采集到截图的日期，降序去重，**不截断**。
+   * 已采集到截图的日期（UTC 日历：按 captured_at 取 UTC 日，缺 captured_at 的老数据
+   * 退回 shot_on），降序去重，**不截断**。
    * 这是「某天没记录只代表没采集」这条口径的物证：模型必须能看到完整的
    * 采集日历，才能如实回答"那天有没有采到"，而不是被迫猜"有没有开播"。
    */
   capturedDates: string[]
   lastOn: string | null
   /**
-   * **正向证据**：截图里带着直播间在线人数或开播时刻的日期，降序去重。这类截图只能
+   * **正向证据**：截图里带着直播间在线人数或开播时刻的日期（UTC 日历，同 capturedDates），降序去重。这类截图只能
    * 在直播进行中采到（自动巡检 / 扩展在直播间里抓的），所以出现在这里的那天
    * **确定在播**。人工上传、两项都读不出的截图不进这里（可能是主页截图）。
    * 与 capturedDates 的区别：那个只回答"采到了什么"，这个能回答"那天在播"。
    * 不在这里依然不代表没播（规则 3 照旧）。
    */
   liveSeenDates: string[]
-  /** liveSeenDates 里最新那张截图的采集时刻（YYYY-MM-DD HH:mm，已换算本地时区）；没有为 null。 */
-  lastLiveSeenAtLocal: string | null
+  /**
+   * 直播中截图的采集时刻（YYYY-MM-DD HH:mm，UTC），降序去重，最多 LIVE_SEEN_AT_LIMIT 条。
+   * 问"设备上的某天有没有开播"时拿它和 meta.deviceDays 的 UTC 区间比对——
+   * 设备日与 UTC 日不重合，只看 liveSeenDates 会差一天。
+   */
+  liveSeenAtUtc: string[]
   /** 全部截图里的在线人数峰值（不是最近一场的峰值——这是全量历史最大值）。 */
   peakViewersAllTime: number | null
   /**
    * 「已播时长」——某一张截图那一刻已经播了多久，不是这场直播总共播了多久
-   * （后续可能还在播，这只是一个下限）。归属的采集时刻见 lastShotUptimeAtLocal，
+   * （后续可能还在播，这只是一个下限）。归属的采集时刻见 lastShotUptimeAtUtc，
    * **不一定是 lastOn 那天**：lastOn 是最新有日期的截图，这个时长取的是全部
    * 截图里 captured_at 最大的那张——如果最新那张恰好没有开播时刻算不出时长，
    * 这里会落到更早一张身上。两个字段没有绑定关系，不能默认配对。
    */
   lastShotUptimeMinutes: number | null
   /**
-   * lastShotUptimeMinutes 所属那张截图的采集时刻（YYYY-MM-DD HH:mm，已按
-   * meta.displayTimeZone 换算），供核对它到底是哪一次采集。
+   * lastShotUptimeMinutes 所属那张截图的采集时刻（YYYY-MM-DD HH:mm，UTC），
+   * 供核对它到底是哪一次采集。
    */
-  lastShotUptimeAtLocal: string | null
+  lastShotUptimeAtUtc: string | null
 }
 
 export interface AskHealth {
@@ -180,14 +213,9 @@ export function dayIn(date: Date, timeZone: string): string {
 }
 
 /**
- * UTC 时刻（ISO）→ 指定时区的「YYYY-MM-DD HH:mm」（24 小时制，含年份）。
- *
- * 不复用 localeZone.ts 的 formatDayTimeInLocaleZone：那个函数按 locale（不是
- * 已解出的 timeZone）找时区、且只出 "MM-DD HH:mm"——本文件内部的聚合函数
- * （liveHabitOf/shotsOf）拿到的是 buildAskContext 已经调过一次
- * timeZoneForLocale 之后的 timeZone，不是原始 locale，硬套那个函数要么得
- * 多传一个参数把 locale 又带回来，要么在这里反查 locale，两种都别扭。
- * 年份不能省：latestStartedAtLocal 可能是几个月甚至跨年前的记录，省略年份
+ * 时刻（ISO）→ 指定时区的「YYYY-MM-DD HH:mm」（24 小时制，含年份）。
+ * 数据包里只用 UTC；设备时区只用于 deviceDays 的日期标签。
+ * 年份不能省：latestStartedAtUtc 可能是几个月甚至跨年前的记录，省略年份
  * 会把两个不同年份的同一个月日读成同一天——而这里的读者是模型，不会像人
  * 一样自动脑补"当然是今年"。
  *
@@ -207,6 +235,65 @@ function localDateTime(iso: string | null, timeZone: string): string | null {
   const [yyyy, mm, dd, hh, mi] = [at('year'), at('month'), at('day'), at('hour'), at('minute')]
   if (!yyyy || !mm || !dd || !hh || !mi) return null
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
+}
+
+/** 时刻（ISO）→ UTC 日历日 YYYY-MM-DD；非法为 null。 */
+function utcDay(iso: string | null): string | null {
+  if (!iso) return null
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? null : new Date(t).toISOString().slice(0, 10)
+}
+
+/** 截图归哪一天（UTC 日历）：有 captured_at 按它，老数据没有时退回 shot_on。 */
+function shotDayUtc(s: { captured_at: string | null; shot_on: string | null }): string | null {
+  return utcDay(s.captured_at) ?? s.shot_on
+}
+
+/** 合法的 IANA 时区名（Intl 认得）原样返回，否则回落 UTC。 */
+export function safeTimeZone(tz: unknown): string {
+  if (typeof tz !== 'string' || tz.length === 0 || tz.length > 64) return UTC
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone
+  } catch {
+    return UTC
+  }
+}
+
+/** timeZone 在 utcMs 这一刻相对 UTC 的偏移（毫秒，东正西负）。 */
+function offsetMs(utcMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(utcMs))
+  const n = (type: string) => Number(parts.find((p) => p.type === type)?.value)
+  const asUtc = Date.UTC(n('year'), n('month') - 1, n('day'), n('hour'), n('minute'), n('second'))
+  return asUtc - Math.floor(utcMs / 1000) * 1000
+}
+
+/** 设备时区的日期 YYYY-MM-DD 的 00:00 → UTC 毫秒（DST 当天也对：按那一刻的偏移再校一次）。 */
+function startOfDayUtc(date: string, timeZone: string): number {
+  const [y, m, d] = date.split('-').map(Number)
+  const guess = Date.UTC(y, m - 1, d)
+  const first = guess - offsetMs(guess, timeZone)
+  return guess - offsetMs(first, timeZone)
+}
+
+/** 设备上的最近 count 天（含今天）各自的 UTC 区间。 */
+export function deviceDaysOf(now: Date, timeZone: string, count: number = DEVICE_DAYS): AskDeviceDay[] {
+  const today = dayIn(now, timeZone)
+  const [y, m, d] = today.split('-').map(Number)
+  const out: AskDeviceDay[] = []
+  for (let i = 0; i < count; i++) {
+    const date = new Date(Date.UTC(y, m - 1, d - i)).toISOString().slice(0, 10)
+    const next = new Date(Date.UTC(y, m - 1, d - i + 1)).toISOString().slice(0, 10)
+    out.push({
+      daysAgo: i,
+      date,
+      utcFrom: localDateTime(new Date(startOfDayUtc(date, timeZone)).toISOString(), UTC)!,
+      utcTo: localDateTime(new Date(startOfDayUtc(next, timeZone)).toISOString(), UTC)!,
+    })
+  }
+  return out
 }
 
 /**
@@ -267,27 +354,25 @@ function startsUpTo(c: CompetitorWithHistory<AskShot>, nowMs: number): string[] 
 
 /**
  * 开播作息。窗口只挡"这是不是规律"这一层推论（slots/sessionsInWindow/
- * recentSessionsLocal），不挡"上一次是什么时候/总共播过几场"这两个硬事实
- * （latestStartedAtLocal/sessionsAllTime）——半年前连播三场、之后再没开播过
+ * recentSessionsUtc），不挡"上一次是什么时候/总共播过几场"这两个硬事实
+ * （latestStartedAtUtc/sessionsAllTime）——半年前连播三场、之后再没开播过
  * 的账号，"够不上规律"是真的，但"上一次开播是 2 月"也是真的，两者不能因为
  * 共用一次过滤就被同一刀切掉。
  * 推论侧与 regionRuler.ts 的标尺共用同一条窗口规则，两处对"新鲜"的定义
  * 不能各跑各的；事实侧只挡未来时刻的脏数据（t <= now），不设下限。
  *
- * 三个给模型直接读的时刻字段（latestStartedAtLocal/recentSessionsLocal，
- * 以及 shotsOf 里的 lastShotUptimeAtLocal）在这里就地转换成 timeZone 下的
- * 本地时间——prompt 层禁止模型做算术，时区换算也是算术，模型没有第二次机会
- * 把 UTC 时刻转成人话，必须在喂给它之前转好，否则它只能原样报出 UTC 时刻，
- * 读者会拿着 zh/ja 界面读出一个差 7-9 小时的错误钟点。
+ * 给模型直接读的时刻字段（latestStartedAtUtc/recentSessionsUtc，以及 shotsOf 里的
+ * lastShotUptimeAtUtc/liveSeenAtUtc）一律格式化成 UTC——设备时区不同的客户端
+ * 拿到的是同一份时刻；"设备上的哪一天"由 meta.deviceDays 给出 UTC 区间去比对。
  */
-function liveHabitOf(c: CompetitorWithHistory<AskShot>, timeZone: string, now: Date): AskLiveHabit {
+function liveHabitOf(c: CompetitorWithHistory<AskShot>, now: Date): AskLiveHabit {
+  const timeZone = UTC
   const nowMs = now.getTime()
   const cutoff = nowMs - RULER_WINDOW_DAYS * DAY_MS
 
   // 硬事实：只挡未来时刻的脏数据，不设下限——半年前的一场开播依然是「事实」。
   // 场次来源是导入的开播记录与截图合并后的（同一场只计一次，见 liveSessions.ts），
   // 与卡片、地区标尺同源，模型读到的场次数才和页面上看到的一致。
-  // 显示时区不动：仍是 buildAskContext 按界面语言解出的 timeZone，这里只换数据来源。
   const allStarts = startsUpTo(c, nowMs)
   // ISO 8601 定长同格式，字符串比较即时刻比较（同 liveSlots.ts 的做法）。
   // 排序/取最大值都在格式化之前对原始 ISO 做——格式化后的字符串在固定时区下
@@ -305,10 +390,10 @@ function liveHabitOf(c: CompetitorWithHistory<AskShot>, timeZone: string, now: D
     slots: habit.slots.map((s) => ({ at: s.label, sessions: s.count })),
     sessionsInWindow: habit.sessions,
     sessionsAllTime: distinctAllStarts.length,
-    latestStartedAtLocal: localDateTime(latestStartedAt, timeZone),
+    latestStartedAtUtc: localDateTime(latestStartedAt, timeZone),
     confidence: habit.slots.length > 0 ? 'ok' : 'insufficient',
     windowDays: RULER_WINDOW_DAYS,
-    recentSessionsLocal: recentSessionStarts(windowedStarts, 5).map((iso) => localDateTime(iso, timeZone)!),
+    recentSessionsUtc: recentSessionStarts(windowedStarts, 5).map((iso) => localDateTime(iso, timeZone)!),
   }
 }
 
@@ -316,9 +401,10 @@ function liveHabitOf(c: CompetitorWithHistory<AskShot>, timeZone: string, now: D
  * 只收截图列表本身——测试也就不用为了几张图造出整棵档案树（同 summary.ts 的取舍）。
  * 入参只要求问答列（AskShot），完整的 CompetitorShot 也照收。
  */
-export function shotsOf(shots: AskShot[], timeZone: string): AskShots {
+export function shotsOf(shots: AskShot[]): AskShots {
+  const timeZone = UTC
   const dates = Array.from(
-    new Set(shots.map((s) => s.shot_on).filter((d): d is string => d != null)),
+    new Set(shots.map(shotDayUtc).filter((d): d is string => d != null)),
   ).sort((a, b) => b.localeCompare(a))
 
   const viewers = shots.map((s) => s.viewer_count).filter((v): v is number => v != null)
@@ -329,12 +415,11 @@ export function shotsOf(shots: AskShot[], timeZone: string): AskShots {
   // 正向证据：带在线人数或开播时刻的截图只能在直播中采到
   const liveShots = shots.filter((s) => s.viewer_count != null || s.stream_started_at != null)
   const liveSeenDates = Array.from(
-    new Set(liveShots.map((s) => s.shot_on).filter((d): d is string => d != null)),
+    new Set(liveShots.map(shotDayUtc).filter((d): d is string => d != null)),
   ).sort((a, b) => b.localeCompare(a))
-  const lastLiveSeenAt = liveShots
-    .map((s) => s.captured_at)
-    .filter((t): t is string => t != null)
-    .reduce<string | null>((a, b) => (a == null || b > a ? b : a), null)
+  const liveSeenAtUtc = Array.from(new Set(
+    liveShots.map((s) => localDateTime(s.captured_at, timeZone)).filter((t): t is string => t != null),
+  )).sort((a, b) => b.localeCompare(a)).slice(0, LIVE_SEEN_AT_LIMIT)
 
   let last: { at: string; minutes: number } | null = null
   for (const s of shots) {
@@ -348,10 +433,10 @@ export function shotsOf(shots: AskShot[], timeZone: string): AskShots {
     capturedDates: dates,
     lastOn: dates[0] ?? null,
     liveSeenDates,
-    lastLiveSeenAtLocal: localDateTime(lastLiveSeenAt, timeZone),
+    liveSeenAtUtc,
     peakViewersAllTime: viewers.length ? Math.max(...viewers) : null,
     lastShotUptimeMinutes: last?.minutes ?? null,
-    lastShotUptimeAtLocal: localDateTime(last?.at ?? null, timeZone),
+    lastShotUptimeAtUtc: localDateTime(last?.at ?? null, timeZone),
   }
 }
 
@@ -384,15 +469,19 @@ function flatten(list: CompetitorWithHistory<AskShot>[], parentHandle: string | 
  * summarizeBoard）用的就是前者，这里必须对齐，否则同一屏对同一个账号
  * 新鲜不新鲜会给出两个矛盾的答案。
  */
-function healthOf(latestCapturedOn: string | null, todayTokyo: string): AskHealth {
+function healthOf(latestCapturedOn: string | null, todayUtc: string): AskHealth {
   if (latestCapturedOn == null) return { metricsAgeDays: null, stale: true }
-  const age = daysBetween(latestCapturedOn, todayTokyo)
+  const age = daysBetween(latestCapturedOn, todayUtc)
   return { metricsAgeDays: age, stale: age > STALE_DAYS }
 }
 
-export function buildAskContext(board: CompetitorBoard<AskShot>, now: Date, locale: string): AskContext {
-  const displayTimeZone = timeZoneForLocale(locale)
-  const todayTokyo = dayIn(now, SHOT_TZ)
+/**
+ * deviceTimeZone：提问设备的 IANA 时区，只用来生成 meta.deviceDays；数据本身一律 UTC。
+ * 非法或缺失回落 UTC（见 safeTimeZone）。
+ */
+export function buildAskContext(board: CompetitorBoard<AskShot>, now: Date, deviceTimeZone: string = UTC): AskContext {
+  const deviceTz = safeTimeZone(deviceTimeZone)
+  const todayUtc = dayIn(now, UTC)
   const flat = flatten(board.competitors, null)
   const nowMs = now.getTime()
 
@@ -408,9 +497,9 @@ export function buildAskContext(board: CompetitorBoard<AskShot>, now: Date, loca
       parentHandle,
       members: c.member_count,
       followers,
-      liveHabit: liveHabitOf(c, displayTimeZone, now),
-      shots: shotsOf(c.shots, displayTimeZone),
-      health: healthOf(c.latest?.captured_on ?? null, todayTokyo),
+      liveHabit: liveHabitOf(c, now),
+      shots: shotsOf(c.shots),
+      health: healthOf(c.latest?.captured_on ?? null, todayUtc),
     }
   })
 
@@ -423,15 +512,18 @@ export function buildAskContext(board: CompetitorBoard<AskShot>, now: Date, loca
   for (const { c } of flat) {
     for (const p of c.history) metricsDays.add(p.captured_on)
     for (const s of c.shots) {
-      if (s.shot_on != null) shotDays.add(s.shot_on)
+      const day = shotDayUtc(s)
+      if (day != null) shotDays.add(day)
     }
     sessionsWithStartTime += startsUpTo(c, nowMs).length
   }
 
   return {
     meta: {
-      todayTokyo,
-      displayTimeZone,
+      nowUtc: localDateTime(now.toISOString(), UTC)!,
+      todayUtc,
+      deviceTimeZone: deviceTz,
+      deviceDays: deviceDaysOf(now, deviceTz),
       coverage: {
         competitors: competitors.length,
         roots: board.competitors.length,

@@ -27,6 +27,7 @@ export async function POST(req: NextRequest) {
     // 只负责把它们原样递过去。见下方 competitor 分支的注释。
     history?: { role: string; content: string }[]
     locale?: string
+    timeZone?: unknown
   }
   try {
     body = await req.json()
@@ -112,7 +113,7 @@ export async function POST(req: NextRequest) {
     // 唯一允许对这份数据做校验判断的地方，本路由不重复一份更弱的校验。
     const history = Array.isArray(body.history) ? body.history : []
     const messages = [...history, { role: 'user', content: text }]
-    const result = await runAskConversation(user.id, { messages, locale: body.locale })
+    const result = await runAskConversation(user.id, { messages, locale: body.locale, timeZone: body.timeZone })
     if (!result.ok) {
       // 只审计 bad_request：那是 parseAskBody 判定客户端发来的 messages/
       // locale 形状不对，属于「畸形输入」，与下面 work_task/expense 分支
