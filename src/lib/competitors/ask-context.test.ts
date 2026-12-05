@@ -621,8 +621,8 @@ test('shots.lastShotUptimeAtLocal: UTC 与本地日期跨天时按当地日历�
 test('shots: 没有任何截图时形状完整且不抛异常', () => {
   const ctx = buildAskContext(board([comp({})]), new Date('2026-08-20T01:00:00Z'), 'zh')
   assert.deepEqual(ctx.competitors[0].shots, {
-    total: 0, capturedDates: [], lastOn: null, peakViewersAllTime: null,
-    lastShotUptimeMinutes: null, lastShotUptimeAtLocal: null,
+    total: 0, capturedDates: [], lastOn: null, liveSeenDates: [], lastLiveSeenAtLocal: null,
+    peakViewersAllTime: null, lastShotUptimeMinutes: null, lastShotUptimeAtLocal: null,
   })
 })
 
@@ -634,6 +634,17 @@ test('shotsOf: 直接单测，不必经过 buildAskContext/comp()/board() 造出
   assert.deepEqual(s.capturedDates, ['2026-08-19', '2026-08-17'])
   assert.equal(s.lastOn, '2026-08-19')
   assert.equal(s.peakViewersAllTime, 900)
+})
+
+test('shots.liveSeenDates: 只收带在线人数或开播时刻的截图（直播中才采得到），人工无数字的图不算', () => {
+  const s = shotsOf([
+    shot({ id: 'a', shot_on: '2026-12-04', viewer_count: 52, stream_started_at: null, captured_at: '2026-12-04T10:30:00Z' }),
+    shot({ id: 'b', shot_on: '2026-12-03', viewer_count: null, stream_started_at: null, captured_at: null }),
+    shot({ id: 'c', shot_on: '2026-11-30', viewer_count: null, stream_started_at: '2026-11-30T10:51:00Z', captured_at: '2026-11-30T11:00:00Z' }),
+  ], 'Asia/Tokyo')
+  assert.deepEqual(s.capturedDates, ['2026-12-04', '2026-12-03', '2026-11-30'])
+  assert.deepEqual(s.liveSeenDates, ['2026-12-04', '2026-11-30'])
+  assert.equal(s.lastLiveSeenAtLocal, '2026-12-04 19:30')
 })
 
 test('身份字段：显示名三级回退 快照名 → 竞品名 → handle', () => {
