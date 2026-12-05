@@ -111,6 +111,16 @@ export interface AskShots {
    */
   capturedDates: string[]
   lastOn: string | null
+  /**
+   * **正向证据**：截图里带着直播间在线人数或开播时刻的日期，降序去重。这类截图只能
+   * 在直播进行中采到（自动巡检 / 扩展在直播间里抓的），所以出现在这里的那天
+   * **确定在播**。人工上传、两项都读不出的截图不进这里（可能是主页截图）。
+   * 与 capturedDates 的区别：那个只回答"采到了什么"，这个能回答"那天在播"。
+   * 不在这里依然不代表没播（规则 3 照旧）。
+   */
+  liveSeenDates: string[]
+  /** liveSeenDates 里最新那张截图的采集时刻（YYYY-MM-DD HH:mm，已换算本地时区）；没有为 null。 */
+  lastLiveSeenAtLocal: string | null
   /** 全部截图里的在线人数峰值（不是最近一场的峰值——这是全量历史最大值）。 */
   peakViewersAllTime: number | null
   /**
@@ -316,6 +326,16 @@ export function shotsOf(shots: AskShot[], timeZone: string): AskShots {
   // 按 captured_at（采集时刻）取最大值，不按数组顺序或 shot_on（那只精确到天）——
   // shot_on 相同的同一天可能有多张截图，写入时 sort_order 恒为 0，数组顺序不可信。
   // 取最大值这一步用原始 ISO 比较，格式化留到最后一步。
+  // 正向证据：带在线人数或开播时刻的截图只能在直播中采到
+  const liveShots = shots.filter((s) => s.viewer_count != null || s.stream_started_at != null)
+  const liveSeenDates = Array.from(
+    new Set(liveShots.map((s) => s.shot_on).filter((d): d is string => d != null)),
+  ).sort((a, b) => b.localeCompare(a))
+  const lastLiveSeenAt = liveShots
+    .map((s) => s.captured_at)
+    .filter((t): t is string => t != null)
+    .reduce<string | null>((a, b) => (a == null || b > a ? b : a), null)
+
   let last: { at: string; minutes: number } | null = null
   for (const s of shots) {
     const parts = shotUptimeParts(s.stream_started_at, s.captured_at)
@@ -327,6 +347,8 @@ export function shotsOf(shots: AskShot[], timeZone: string): AskShots {
     total: shots.length,
     capturedDates: dates,
     lastOn: dates[0] ?? null,
+    liveSeenDates,
+    lastLiveSeenAtLocal: localDateTime(lastLiveSeenAt, timeZone),
     peakViewersAllTime: viewers.length ? Math.max(...viewers) : null,
     lastShotUptimeMinutes: last?.minutes ?? null,
     lastShotUptimeAtLocal: localDateTime(last?.at ?? null, timeZone),
