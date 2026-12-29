@@ -54,7 +54,7 @@
 
 ## 6. 权限
 
-所有登录用户可读、可增删改（清单、团级字段、截图、归属）。service 层不做 `is_admin` 收紧，`canEdit` 恒为 `true`。快照写入只走 service-role 采集脚本。
+所有登录用户可读、可增删改（清单、团级字段、截图、归属）。service 层不做 `is_admin` 收紧，`canEdit` 恒为 `true`。快照写入原走 service-role 采集脚本，2026-12-29 起停用（见 §12）。
 
 ---
 
@@ -70,7 +70,7 @@ src/lib/competitors/**     纯函数 + service.ts（ServiceResult<T>）
 src/app/api/competitors/** REST（authGuard → service → NextResponse.json({data,error})）
 src/app/[locale]/(app)/competitors/page.tsx   server page（force-dynamic）
 src/components/competitors/**                  client 视图
-scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯一快照写入口）
+scripts/record-competitor-snapshot.ts          已停用（2026-12-29），运行即报错
 ```
 
 技术栈：Next.js App Router、next-intl（zh/en/ja 三语 + parity 守卫）、Supabase（`@supabase/ssr` cookie 客户端 / service-role 脚本）、`node:test` + `--experimental-strip-types`、Tailwind、lucide-react。
@@ -223,13 +223,9 @@ scripts/record-competitor-snapshot.ts          service-role 采集脚本（唯�
 
 ## 12. 采集与「下探」工作流
 
-`scripts/record-competitor-snapshot.ts`（service-role，唯一快照写入口）：
-1. 用内置浏览器逐个打开 TikTok 主页，读指标 + bio。
-2. 组装 JSON 跑脚本：`node --env-file=.env.local --experimental-strip-types scripts/record-competitor-snapshot.ts < payload.json`
-3. 脚本按 `(platform,handle)` upsert 竞品、按 `(competitor_id,captured_on)` upsert 当日快照；数字缺失用 `raw` 缩写经 `parseCount` 解析。
-4. **下探一跳**：从该竞品 bio 用 `extractMentionedHandles` 提取 @主播，作为子账号 upsert（`parent_id=父`、`note=来自 @父 简介`，`ignoreDuplicates`——已存在则不动、不重挂）。只加条目不递归、不强抓数据。
-
-> `ignoreDuplicates` 意味着**存量账号不会被自动改归属**；批量纠正存量归属需显式 `UPDATE competitors SET parent_id ... WHERE handle=...`（按 handle 精确匹配）。注意部分主播 handle 是日文昵称，bio 的 @提及未必与库内 handle 一致，需人工核对。
+> **2026-12-29 起停用**：正式库已从 Supabase 迁走，本仓库里直连 Supabase 写竞品数据的脚本
+> （`scripts/record-competitor-snapshot.ts`、`scripts/live-watch/record-*.mjs`）运行即报错，不再写库。
+> 直播截图与开播记录走浏览器扩展（§12.1）。原来的「下探一跳」（从 bio 提取 @主播自动建子账号）没有替代，子账号在后台手动添加。
 
 ### 12.1 浏览器扩展一键上传
 
